@@ -24,11 +24,17 @@ reading, whether it appears on the taskbar, in the flyout, or both.
 The widget's rows and columns can be reordered by dragging, and text size, spacing, labels (icon, text or both),
 badges and flyout transparency are adjustable.
 
+In the flyout, the CPU and GPU cards show each reading's **current, minimum and maximum**. Min and max are collected
+the whole time the app runs, whether or not the flyout is open, and each card's **Reset** button starts them over.
+Progress bars on these two cards are off by default; turn them on under **Settings > Appearance**.
+
 Units ("GHz", "%", "GB") are drawn smaller and muted so the number stands out.
 
 With several displays, **Settings > General > Displays** lets you show the widget on the taskbar of the main
 display only (the default), on any displays you pick, or on all of them, including ones you connect later.
 Other displays need Windows' *Show my taskbar on all displays* setting turned on, since the widget sits on a taskbar.
+
+The widget keeps clear of the taskbar's own buttons: it sits at the far left when the icons are centered, and next to the notification area when they are left-aligned or the widget is too wide for the left side. With an auto-hiding taskbar it slides in and out with it.
 
 ## Requirements
 
@@ -111,9 +117,10 @@ and doesn't contact Anthropic itself: the `claude` you installed does its own ta
 one Claude reading is switched on, and also refreshes when you open the flyout.
 
 The call is trimmed to start fast and touch nothing else: no connectors, no user settings or hooks, no tools, no saved
-session. It keeps `claude-empty-mcp.json` in `%LOCALAPPDATA%\TaskbarHWM` for that.
+session. It keeps `claude-empty-mcp.json` in `%LOCALAPPDATA%\TaskbarHWM` for that. Claude Code is started with your
+ordinary rights, not TaskbarHWM's administrator rights, because it lives in a folder any program of yours can write to.
 
-If you use an API key instead of a plan, Claude Code has no limits to report, and the page says so.
+If Claude Code is signed out, or uses an API key instead of a plan, it has no limits to report, and the page says so.
 
 ### Optional: context use and session cost
 
@@ -169,7 +176,7 @@ powershell -File scripts\build-installer.ps1
 
 Builds the app, then compiles `installer\TaskbarHWM.iss`.
 
-Silent install for scripts: `TaskbarHWM-Setup-0.1.2.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
+Silent install for scripts: `TaskbarHWM-Setup-0.1.3.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
 (add `/TASKS="!autostart"` to skip autostart). `/DRYRUNPAWNIO` pretends PawnIO is missing and only downloads and
 verifies its installer, which is useful for testing.
 
@@ -183,6 +190,7 @@ TaskbarHWM.exe --dump [file]        print a few seconds of sensor readings (CPUs
 TaskbarHWM.exe --autostart on|off   create or remove the sign-in task
 TaskbarHWM.exe --claude on|off      connect or disconnect Claude Code's status line (what the Claude page's button does)
 TaskbarHWM.exe --verify-installer   check the PawnIO download and hash steps without running the installer
+TaskbarHWM.exe --verify-unelevated <file>   check that programs started for you don't get administrator rights
 cargo test                          unit tests (sensor decoding, value formatting, network totals)
 ```
 
@@ -190,6 +198,7 @@ Environment switches for development: `HWM_CLAUDE_DIR` and `HWM_DATA_DIR` point 
 folders instead of your real `.claude` and `%LOCALAPPDATA%\TaskbarHWM` (the tests do this); `HWM_KEEP_OPEN=1` keeps
 the flyout open when it loses focus;
 `HWM_FAKE_PAWN=active|missing|restart|failed` previews the PawnIO card's states.
+`HWM_GPU_REBUILD_SECS=3` makes the GPU sensors start over every 3 seconds, to exercise what happens after a driver update.
 
 Source layout: `src\sensors` (CPU, GPU, memory, disk, network samplers), `src\metrics.rs` (the catalogue of
 readings and how they are formatted and laid out), `src\ui` (the widget, the flyout and its drawing code),

@@ -62,6 +62,16 @@ fn energy_ticks(prev: u64, now: u64) -> u64 {
     if now >= prev { now - prev } else { now + (1u64 << 32) - prev }
 }
 
+/// Power from the energy used over `secs`. None when that can't be trusted: a gap far longer than any update interval
+/// means the PC slept (the counter may have restarted), and no desktop chip draws thousands of watts.
+fn watts(ticks: u64, unit: f64, secs: f64) -> Option<f32> {
+    if !(0.05..30.0).contains(&secs) {
+        return None;
+    }
+    let w = (ticks as f64 * unit / secs) as f32;
+    (w < 2000.0).then_some(w)
+}
+
 /// MSR_RAPL_POWER_UNIT / MSR_PWR_UNIT: bits 12:8 are the energy unit, 1 / 2^n joules per counter tick.
 fn rapl_energy_unit(unit_msr: u64) -> f64 {
     1.0 / (1u64 << ((unit_msr >> 8) & 0x1F)) as f64
@@ -255,9 +265,7 @@ impl PawnIo {
         let now = Instant::now();
         let prev = self.last_energy.replace((raw, now));
         let (p_raw, p_t) = prev?;
-        let ticks = energy_ticks(p_raw, raw);
-        let dt = now.duration_since(p_t).as_secs_f64();
-        (dt > 0.05).then(|| (ticks as f64 * self.energy_unit / dt) as f32)
+        watts(energy_ticks(p_raw, raw), self.energy_unit, now.duration_since(p_t).as_secs_f64())
     }
 
     /// Intel integrated-graphics power (RAPL "PP1" energy counter), from the delta since the previous call.
@@ -272,8 +280,7 @@ impl PawnIo {
         }
         let now = Instant::now();
         let (p_raw, p_t) = self.last_gpu_energy.replace((raw, now))?;
-        let dt = now.duration_since(p_t).as_secs_f64();
-        (dt > 0.05).then(|| (energy_ticks(p_raw, raw) as f64 * self.energy_unit / dt) as f32)
+        watts(energy_ticks(p_raw, raw), self.energy_unit, now.duration_since(p_t).as_secs_f64())
     }
 }
 
@@ -291,6 +298,14 @@ impl Drop for PawnIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_readings_that_cannot_be_right_are_dropped() {
+        let unit = 1.0 / 65536.0;
+        assert_eq!(watts(65536 * 60, unit, 1.0), Some(60.0));
+        assert_eq!(watts(65536 * 60, unit, 120.0), None); // slept in between
+        assert_eq!(watts(u32::MAX as u64, unit, 1.0), None); // the counter restarted
+    }
 
     #[test]
     fn intel_temp_is_tjmax_minus_readout() {

@@ -76,6 +76,7 @@ fn run(notify: isize) -> Result<bool, String> {
         set(SetupState::Working("Downloading..."), notify);
         download(&exe)?;
         set(SetupState::Working("Verifying..."), notify);
+        let _held = hold(&exe)?;
         verify(&exe)?;
         set(SetupState::Working("Installing..."), notify);
         install(&exe)
@@ -111,6 +112,14 @@ fn download(dest: &Path) -> Result<(), String> {
         URLDownloadToFileW(None, &HSTRING::from(URL), &HSTRING::from(dest.as_os_str()), 0, None)
             .map_err(|_| "Download failed. Check your internet connection.".to_string())
     }
+}
+
+/// Keeps the file open with writing and deleting refused. While it is held, neither it nor the folder around it can be
+/// replaced, so what gets run is what was checked.
+fn hold(file: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(file).map_err(|_| "Couldn't read the download".to_string())
 }
 
 fn verify(file: &Path) -> Result<(), String> {
@@ -196,4 +205,26 @@ pub fn selftest() -> String {
     let _ = std::fs::remove_dir(&dir);
     let _ = writeln!(log, "cleaned up: {}", !dir.exists());
     log
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_program_still_runs_but_cannot_be_swapped() {
+        let base = std::env::temp_dir().join(format!("hwm-hold-test-{}", std::process::id()));
+        let dir = base.join("inner");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("copy.exe");
+        std::fs::copy(std::env::var_os("ComSpec").unwrap(), &exe).unwrap();
+
+        let held = hold(&exe).unwrap();
+        assert!(std::fs::write(&exe, "other").is_err());
+        assert!(std::fs::remove_file(&exe).is_err());
+        assert!(std::fs::rename(&dir, base.join("moved")).is_err());
+        assert!(Command::new(&exe).args(["/c", "exit", "0"]).status().unwrap().success());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

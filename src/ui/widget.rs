@@ -11,12 +11,12 @@ use windows_numerics::Vector2;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::gfx::{Gfx, Surface};
@@ -27,6 +27,7 @@ use crate::shell::displays;
 use crate::sensors::{Sampler, Snapshot};
 
 const WM_SNAPSHOT: u32 = WM_APP + 1;
+use crate::shell::taskbar::WM_TASKBAR;
 /// Posted by the flyout when the user changed a setting.
 pub const WM_CONFIG: u32 = WM_APP + 2;
 /// Posted by the right-click menu: open the flyout on its settings page.
@@ -97,6 +98,14 @@ struct Win {
     monitor: String,
     /// The taskbar window it sits over.
     tray: HWND,
+    /// A fullscreen window covers its display.
+    fullscreen: bool,
+    /// The taskbar is auto-hidden and currently tucked away below the screen edge.
+    tucked: bool,
+    /// Not shown, for either reason.
+    hidden: bool,
+    /// Size of the visible part when the taskbar is partly slid out of view (None = all of it).
+    clip: Option<(i32, i32)>,
 }
 
 impl Win {
@@ -122,7 +131,7 @@ impl Win {
                 let _ = DestroyWindow(hwnd);
                 return None;
             };
-            Some(Win { hwnd, surface, pos: (0, 0), hover: false, pressed: false, monitor, tray })
+            Some(Win { hwnd, surface, pos: (0, 0), hover: false, pressed: false, monitor, tray, fullscreen: false, tucked: false, hidden: false, clip: None })
         }
     }
 }
@@ -151,7 +160,6 @@ struct App {
     label_dy: f32,
     blocks: Vec<Block>,
     width_dip: f32,
-    hidden_fullscreen: bool,
     first_run_checked: bool,
 }
 
@@ -384,10 +392,15 @@ impl App {
     fn sync_windows(&mut self) {
         let all = displays::list();
         let trays = displays::trays();
-        let desired: Vec<(String, HWND)> = displays::selected(&self.cfg.widget_displays, &all)
+        let mut desired: Vec<(String, HWND)> = displays::selected(&self.cfg.widget_displays, &all)
             .into_iter()
             .filter_map(|d| trays.iter().find(|(_, key)| *key == d.key).map(|(tray, _)| (d.key.clone(), *tray)))
             .collect();
+        // None of the chosen displays has a taskbar (Windows' "show on all displays" is off): use the main one. The
+        // widget is the only way into the settings, so it must not vanish.
+        if desired.is_empty() {
+            desired.extend(trays.first().map(|(tray, key)| (key.clone(), *tray)));
+        }
         // Drop windows that were destroyed (Explorer restarting takes its taskbar's windows with it) or are no longer wanted.
         let mut i = 0;
         while i < self.wins.len() {
@@ -403,6 +416,9 @@ impl App {
                 }
             }
         }
+        let trays: Vec<HWND> = desired.iter().map(|(_, t)| *t).collect();
+        crate::shell::taskbar::watch(&trays);
+        ensure_move_hook(trays.first().copied());
         for (key, tray) in desired {
             match self.wins.iter_mut().find(|w| w.monitor == key) {
                 Some(w) => w.tray = tray,
@@ -416,15 +432,47 @@ impl App {
     }
 
     fn place_all(&mut self) {
-        let (width_dip, hidden) = (self.width_dip, self.hidden_fullscreen);
+        let width_dip = self.width_dip;
         for w in &mut self.wins {
-            place_win(w, width_dip, hidden);
+            w.fullscreen = fullscreen_covers(w.tray);
+            place_win(w, width_dip);
         }
     }
 
     fn render(&self) {
         for i in 0..self.wins.len() {
-            self.render_win(i);
+            if !self.wins[i].hidden {
+                self.render_win(i);
+            }
+        }
+    }
+
+    /// Hides the widget on any display where a fullscreen window now covers it, and shows it again when that goes away.
+    fn refresh_fullscreen(&mut self) {
+        let width_dip = self.width_dip;
+        for i in 0..self.wins.len() {
+            let fullscreen = fullscreen_covers(self.wins[i].tray);
+            if fullscreen != self.wins[i].fullscreen {
+                self.wins[i].fullscreen = fullscreen;
+                place_win(&mut self.wins[i], width_dip);
+                if !self.wins[i].hidden {
+                    self.render_win(i);
+                }
+            }
+        }
+    }
+
+    /// A taskbar moved (it slides in and out when auto-hide is on): follow it right away.
+    fn follow_tray(&mut self, tray: HWND) {
+        let width_dip = self.width_dip;
+        for i in 0..self.wins.len() {
+            if self.wins[i].tray == tray {
+                let was_hidden = self.wins[i].hidden;
+                place_win(&mut self.wins[i], width_dip);
+                if was_hidden && !self.wins[i].hidden {
+                    self.render_win(i);
+                }
+            }
         }
     }
 
@@ -570,17 +618,12 @@ impl App {
     }
 
     fn on_tick(&mut self) {
-        let state = unsafe { SHQueryUserNotificationState() };
-        let fullscreen = matches!(state, Ok(s) if s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE)
-            && fullscreen_app_in_front();
-        self.hidden_fullscreen = fullscreen;
         self.theme = Theme::current();
+        refresh_autohide();
         // Displays and taskbars come and go; re-asserting position also keeps us above a taskbar that re-raises itself.
         self.sync_windows();
         self.place_all();
-        if !fullscreen {
-            self.render();
-        }
+        self.render();
     }
 }
 
@@ -591,21 +634,24 @@ unsafe fn raise_if_covered(w: &Win) {
     }
 }
 
-/// WinEvent hook: something in the system was raised or reordered.
-unsafe extern "system" fn on_z_event(_hook: HWINEVENTHOOK, event: u32, _hwnd: HWND, _object: i32, _child: i32, _thread: u32, _time: u32) {
+/// WinEvent hook: a window was raised, reordered, activated or shown somewhere in the system.
+unsafe extern "system" fn on_z_event(_hook: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, _child: i32, _thread: u32, _time: u32) {
+    // A window appearing matters only if it is a top-level window that fills a screen (a game or remote desktop opening).
+    if event == EVENT_OBJECT_SHOW && (object != 0 || !fills_a_monitor(hwnd)) {
+        return;
+    }
     APP.with(|cell| {
-        // A new foreground window can mean a fullscreen app came or went: check right away instead of at the next tick.
-        if event == EVENT_SYSTEM_FOREGROUND {
+        // A fullscreen app can come or go with any of these: check right away instead of waiting for the next tick.
+        if event != EVENT_OBJECT_REORDER {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(app) = guard.as_mut() {
-                    app.on_tick();
-                    return;
+                    app.refresh_fullscreen();
                 }
             }
         }
         if let Ok(guard) = cell.try_borrow() {
             if let Some(app) = guard.as_ref() {
-                for w in &app.wins {
+                for w in app.wins.iter().filter(|w| !w.hidden) {
                     raise_if_covered(w);
                 }
             }
@@ -614,59 +660,195 @@ unsafe extern "system" fn on_z_event(_hook: HWINEVENTHOOK, event: u32, _hwnd: HW
 }
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_REORDER: u32 = 0x8004;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 
-/// Whether an application window is really covering a whole screen (a fullscreen game or video).
-///
-/// Windows' own "busy" flag is not enough on its own: it also reads as busy while the desktop is in front (after
-/// Win+D) and for some dialogs. So the window in front must be a normal application window that fills its monitor.
-fn fullscreen_app_in_front() -> bool {
+/// WinEvent hook: a window moved. Only the taskbars matter (Explorer's windows are all that is listened to).
+unsafe extern "system" fn on_move(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, object: i32, _child: i32, _thread: u32, _time: u32) {
+    if object != 0 {
+        return; // OBJID_WINDOW only: not the cursor, carets or inner controls
+    }
+    APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(app) = guard.as_mut() {
+                if app.wins.iter().any(|w| w.tray == hwnd) {
+                    app.follow_tray(hwnd);
+                }
+            }
+        }
+    });
+}
+
+thread_local! {
+    /// The hook on Explorer's window moves, and the Explorer it was set for (a restarted Explorer needs a new one).
+    static MOVE_HOOK: RefCell<Option<(HWINEVENTHOOK, u32)>> = const { RefCell::new(None) };
+}
+
+/// Listens for the taskbar moving, in whichever Explorer is running now.
+fn ensure_move_hook(tray: Option<HWND>) {
+    use windows::Win32::UI::Accessibility::UnhookWinEvent;
+    let Some(tray) = tray else { return };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(tray, Some(&mut pid)) };
+    MOVE_HOOK.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.as_ref().is_some_and(|(_, p)| *p == pid) || pid == 0 {
+            return;
+        }
+        if let Some((old, _)) = h.take() {
+            unsafe {
+                let _ = UnhookWinEvent(old);
+            }
+        }
+        let hook = unsafe { SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_move), pid, 0, 0) };
+        if !hook.is_invalid() {
+            *h = Some((hook, pid));
+        }
+    });
+}
+
+fn monitor_rect(of: HWND) -> Option<RECT> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return false;
-        }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(fg, &mut buf).max(0) as usize;
-        let class = String::from_utf16_lossy(&buf[..n]);
-        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-            return false;
-        }
-        let mut r = RECT::default();
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowRect(fg, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-            return false;
-        }
-        let m = mi.rcMonitor;
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        GetMonitorInfoW(MonitorFromWindow(of, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool().then_some(mi.rcMonitor)
     }
 }
 
-/// Positions a widget window over the left end of its taskbar and resizes its bitmap to match.
-fn place_win(w: &mut Win, width_dip: f32, hidden: bool) {
+/// The display a taskbar belongs to. Its top-left corner decides, not its biggest overlap: an auto-hidden taskbar has
+/// slid mostly onto the display below, if there is one.
+fn tray_monitor(tray: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     unsafe {
-        if hidden {
-            hide_self(w.hwnd);
-            return;
-        }
+        let mut r = RECT::default();
+        GetWindowRect(tray, &mut r).ok()?;
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromPoint(POINT { x: r.left, y: r.top }, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool().then_some(mi.rcMonitor)
+    }
+}
+
+fn covers(r: &RECT, m: &RECT) -> bool {
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+
+/// Whether `hwnd` is a window as big as the monitor it is on.
+unsafe fn fills_a_monitor(hwnd: HWND) -> bool {
+    let mut r = RECT::default();
+    GetWindowRect(hwnd, &mut r).is_ok() && monitor_rect(hwnd).is_some_and(|m| covers(&r, &m))
+}
+
+struct Scan {
+    monitor: RECT,
+    pid: u32,
+    fullscreen: bool,
+}
+
+/// Looks down the windows from the top, on one monitor, for the first real application window: that one decides.
+unsafe extern "system" fn scan_proc(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let s = &mut *(lp.0 as *mut Scan);
+    let keep_looking = windows::core::BOOL(1);
+    if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+        return keep_looking;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if pid == s.pid {
+        return keep_looking;
+    }
+    // Tool windows, click-through and non-activating windows are overlays and helpers, not the app in front.
+    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+    if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0 {
+        return keep_looking;
+    }
+    let mut cloaked = 0i32;
+    if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut i32 as *mut c_void, 4).is_ok() && cloaked != 0 {
+        return keep_looking;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(h, &mut buf).max(0) as usize;
+    if matches!(String::from_utf16_lossy(&buf[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        return keep_looking;
+    }
+    let mut r = RECT::default();
+    if GetWindowRect(h, &mut r).is_err() {
+        return keep_looking;
+    }
+    let m = s.monitor;
+    let (w, ht) = (r.right.min(m.right) - r.left.max(m.left), r.bottom.min(m.bottom) - r.top.max(m.top));
+    let area = (m.right - m.left) as i64 * (m.bottom - m.top) as i64;
+    if w <= 0 || ht <= 0 || (w as i64 * ht as i64) * 4 < area {
+        // Another monitor, or a small window: not what decides.
+        return keep_looking;
+    }
+    s.fullscreen = covers(&r, &m);
+    windows::core::BOOL(0)
+}
+
+/// Whether a fullscreen application (a game, a remote desktop session, a fullscreen video) is covering the display
+/// that `tray` is on.
+///
+/// This looks at the windows themselves rather than at which one has focus or at Windows' "busy" flag: a game or
+/// remote desktop that has just opened is on top of the screen before it has taken focus, and the flag also reads busy
+/// while the desktop is in front (Win+D). The topmost real application window on the display decides: if it fills the
+/// display, we are covered; a maximized window leaves the taskbar visible, so it doesn't count.
+fn fullscreen_covers(tray: HWND) -> bool {
+    // With an auto-hiding taskbar a maximized window covers the whole display too, so a covering window says nothing.
+    // The widget is hidden while the taskbar is tucked away anyway, which is also what a fullscreen app causes.
+    if AUTOHIDE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(monitor) = tray_monitor(tray) else { return false };
+    let mut scan = Scan { monitor, pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }, fullscreen: false };
+    unsafe {
+        let _ = EnumWindows(Some(scan_proc), LPARAM(&mut scan as *mut Scan as isize));
+    }
+    scan.fullscreen
+}
+
+/// Whether the taskbar is set to hide itself, as of the last check (once a second).
+static AUTOHIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn refresh_autohide() {
+    use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
+    let mut data = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32;
+    AUTOHIDE.store(state & ABS_AUTOHIDE != 0, Ordering::Relaxed);
+}
+
+/// Positions a widget window on its taskbar, in free space beside the taskbar's own buttons, and resizes its bitmap to
+/// match. Hides it while a fullscreen window covers the display or an auto-hidden taskbar is tucked away.
+fn place_win(w: &mut Win, width_dip: f32) {
+    unsafe {
         let tray = w.tray;
         let mut r = RECT::default();
         if GetWindowRect(tray, &mut r).is_err() {
             return;
         }
         let (tw, th) = (r.right - r.left, r.bottom - r.top);
-        if tw < th {
-            // Vertical taskbars aren't supported yet.
+        // How much of the taskbar is on screen: an auto-hidden taskbar rests with a couple of pixels showing and slides up.
+        let visible = tray_monitor(tray).map_or(th, |m| (m.bottom - r.top).clamp(0, th));
+        w.tucked = visible <= 4;
+        w.hidden = w.fullscreen || w.tucked || tw < th; // vertical taskbars aren't supported yet
+        if w.hidden {
             hide_self(w.hwnd);
             return;
         }
         let dpi = GetDpiForWindow(tray).max(96) as f32;
         let scale = dpi / 96.0;
         let w_px = ((width_dip + EDGE) * scale).ceil() as i32;
-        w.pos = (r.left, r.top);
+        let x = crate::shell::taskbar::slot_x(r.left, r.right, &crate::shell::taskbar::taken(tray), w_px + 2);
+        w.pos = (x, r.top);
         let _ = w.surface.resize(w_px as u32, th as u32, dpi);
-        // Size and position are applied by UpdateLayeredWindow when drawing; the rest keeps us shown and on top.
+        // While the taskbar is partly out of view, show just the part that is in view (and never lie over the next display).
+        let clip = (visible < th).then_some((w_px, visible));
+        if clip != w.clip {
+            w.clip = clip;
+            let region = clip.map(|(cw, ch)| CreateRectRgn(0, 0, cw, ch));
+            SetWindowRgn(w.hwnd, region, true);
+        }
+        // Size is applied by UpdateLayeredWindow when drawing; the move keeps us on the taskbar as it slides.
         //
         // The taskbar owns us: Windows keeps an owned window directly above its owner, so when the taskbar
         // raises itself (a right-click on it, an app opening from it) we are raised in the same step instead of
@@ -675,12 +857,12 @@ fn place_win(w: &mut Win, width_dip: f32, hidden: bool) {
         if GetWindowLongPtrW(w.hwnd, GWLP_HWNDPARENT) != tray.0 as isize {
             SetWindowLongPtrW(w.hwnd, GWLP_HWNDPARENT, tray.0 as isize);
         }
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
         if !IsWindowVisible(w.hwnd).as_bool() || (!MENU_OPEN.load(Ordering::Relaxed) && is_below(w.hwnd, tray)) {
             // Only when the taskbar has actually ended up above us (and no menu of ours is open): never over a menu.
-            let _ = SetWindowPos(w.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(w.hwnd, Some(HWND_TOPMOST), x, r.top, 0, 0, flags);
         } else {
-            let _ = SetWindowPos(w.hwnd, None, 0, 0, 0, 0, flags | SWP_NOZORDER);
+            let _ = SetWindowPos(w.hwnd, None, x, r.top, 0, 0, flags | SWP_NOZORDER);
         }
     }
 }
@@ -693,6 +875,10 @@ fn spawn_sampler(hwnd: HWND, shared: Arc<Mutex<Snapshot>>) {
         loop {
             let snap = sampler.sample();
             n = n.wrapping_add(1);
+            // The first readings of the rate counters span almost no time and can be wild: leave them out of min/max.
+            if n > 2 {
+                crate::ranges::record(&snap);
+            }
             // Once after init (NVML etc. leave a lot of cold pages), then occasionally.
             if n == 3 || n % 60 == 0 {
                 crate::sensors::trim_working_set();
@@ -841,6 +1027,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_SNAPSHOT => app.on_snapshot(),
             WM_OPEN_SETTINGS => app.open_settings(Some(HWND(wp.0 as *mut c_void))),
             crate::shell::setup::WM_SETUP => super::flyout::update(&app.snap),
+            WM_TASKBAR => {
+                app.place_all();
+                app.render();
+            }
             WM_CONFIG => {
                 app.cfg = crate::config::get();
                 app.sync_windows();
@@ -946,9 +1136,9 @@ pub fn run(cfg: Config) -> Result<()> {
             label_dy: 0.0,
             blocks: Vec::new(),
             width_dip: 120.0,
-            hidden_fullscreen: false,
             first_run_checked: false,
         };
+        refresh_autohide();
         app.sync_windows();
         app.rebuild();
         app.place_all();
@@ -959,10 +1149,11 @@ pub fn run(cfg: Config) -> Result<()> {
         // The taskbar jumps above the widget whenever it is raised (Win+D, clicking it, opening Start); the tick would
         // put the widget back a moment later, which shows as a flicker. These events let it go back right away.
         const WINEVENT_OUTOFCONTEXT: u32 = 0;
-        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_REORDER] {
+        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER] {
             let _ = SetWinEventHook(event, event, None, Some(on_z_event), 0, 0, WINEVENT_OUTOFCONTEXT);
         }
         spawn_sampler(controller, shared);
+        crate::shell::taskbar::start(controller.0 as isize);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

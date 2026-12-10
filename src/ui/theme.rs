@@ -17,6 +17,8 @@ pub struct Theme {
     pub card_stroke: D2D1_COLOR_F,
     pub track: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
+    /// Text and knobs drawn on top of the accent color.
+    pub on_accent: D2D1_COLOR_F,
     /// Status colors: good / caution / bad.
     pub ok: D2D1_COLOR_F,
     pub warn: D2D1_COLOR_F,
@@ -82,6 +84,34 @@ fn accent(dark: bool) -> D2D1_COLOR_F {
     }
 }
 
+/// Relative luminance (0 black, 1 white), as contrast ratios use it.
+fn luminance(c: D2D1_COLOR_F) -> f32 {
+    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// A very dark or muted accent barely shows on a dark window, so a switch that is on looked off. Lighten it to the
+/// brightness Windows' default accent has in dark mode, which also stands out when the acrylic has something bright
+/// behind it.
+fn visible_on_dark(mut c: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    for _ in 0..40 {
+        if luminance(c) >= 0.35 {
+            break;
+        }
+        c = D2D1_COLOR_F { r: c.r + (1.0 - c.r) * 0.06, g: c.g + (1.0 - c.g) * 0.06, b: c.b + (1.0 - c.b) * 0.06, a: c.a };
+    }
+    c
+}
+
+/// Black on a bright accent, white otherwise.
+fn text_on(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    if luminance(c) > 0.3 {
+        color(0, 0, 0, 1.0)
+    } else {
+        color(255, 255, 255, 1.0)
+    }
+}
+
 fn with_alpha(mut c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     c.a = a;
     c
@@ -100,6 +130,7 @@ impl Theme {
                 card_stroke: color(0, 0, 0, 0.06),
                 track: color(0, 0, 0, 0.12),
                 accent: accent(false),
+                on_accent: text_on(accent(false)),
                 ok: color(15, 123, 15, 1.0),
                 warn: color(157, 93, 0, 1.0),
                 bad: color(196, 43, 28, 1.0),
@@ -116,7 +147,8 @@ impl Theme {
                 card_fill: color(255, 255, 255, 0.05),
                 card_stroke: color(0, 0, 0, 0.10),
                 track: color(255, 255, 255, 0.16),
-                accent: accent(true),
+                accent: visible_on_dark(accent(true)),
+                on_accent: text_on(visible_on_dark(accent(true))),
                 ok: color(108, 203, 95, 1.0),
                 warn: color(252, 194, 0, 1.0),
                 bad: color(255, 153, 164, 1.0),

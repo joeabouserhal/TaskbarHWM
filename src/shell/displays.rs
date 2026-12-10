@@ -5,11 +5,11 @@
 //! identified by its device name (`\\.\DISPLAY2`), which stays the same while the monitor stays plugged into the same
 //! output, so it can be saved in the settings.
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect};
 
 /// The entry in the setting that means "every display, including ones plugged in later".
 pub const ALL: &str = "*";
@@ -78,7 +78,13 @@ pub fn selected<'a>(chosen: &[String], all: &'a [Display]) -> Vec<&'a Display> {
 pub fn trays() -> Vec<(HWND, String)> {
     let mut out = Vec::new();
     let mut add = |h: HWND| {
-        let key = unsafe { describe(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)) }.map(|d| d.key);
+        // By the taskbar's top-left corner: an auto-hidden one has slid mostly onto the display below, if there is one.
+        let key = unsafe {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            describe(MonitorFromPoint(POINT { x: r.left, y: r.top }, MONITOR_DEFAULTTONEAREST))
+        }
+        .map(|d| d.key);
         if let Some(key) = key {
             out.push((h, key));
         }

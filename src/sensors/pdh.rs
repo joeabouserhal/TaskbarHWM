@@ -1,6 +1,6 @@
 //! Thin wrapper over the Windows Performance Data Helper (the same counters Task Manager uses).
 use std::collections::HashMap;
-use windows::core::{w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::System::Performance::*;
 
 const PDH_MORE_DATA: u32 = 0x800007D2;
@@ -84,9 +84,4 @@ impl Counter {
         }
         out
     }
-}
-
-#[allow(dead_code)]
-pub fn _unused() -> PCWSTR {
-    w!("")
 }

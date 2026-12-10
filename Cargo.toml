@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-hwm"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Lightweight hardware monitor widget for the Windows taskbar"
 
@@ -46,6 +46,7 @@ features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_System_Performance",
+  "Win32_System_Pipes",
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_LibraryLoader",

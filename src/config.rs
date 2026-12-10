@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -18,6 +18,8 @@ pub struct Config {
     pub label_style: String,
     /// Draw the taskbar row labels inside a colored badge so they stand apart from the values.
     pub label_badge: bool,
+    /// Progress bars under the usage and VRAM rows of the flyout's CPU and GPU cards.
+    pub cpu_gpu_bars: bool,
     /// Disks ("C:") hidden from the flyout. Everything connected is shown unless listed here.
     pub disks_hidden: Vec<String>,
     /// GPUs (by `GpuStats::key`) hidden from the flyout. Every GPU is shown unless listed here.
@@ -67,6 +69,7 @@ impl Default for Config {
             gap: 8.0,
             label_style: "both".to_string(),
             label_badge: true,
+            cpu_gpu_bars: false,
             disks_hidden: Vec::new(),
             gpus_hidden: Vec::new(),
             gpus_pinned: Vec::new(),
@@ -143,6 +146,8 @@ impl Config {
         if !matches!(self.label_style.as_str(), "icon" | "text" | "both") {
             self.label_style = "both".to_string();
         }
+        self.interval_ms = clamp_interval(self.interval_ms);
+        self.tint = self.tint.min(255);
         self.font_size = if self.font_size.is_finite() { self.font_size.round().clamp(9.0, 15.0) } else { 12.0 };
         self.gap = if self.gap.is_finite() { self.gap.round().clamp(2.0, 24.0) } else { 8.0 };
         fix_order(&mut self.row_order, crate::metrics::ROW_KEYS);
@@ -150,15 +155,7 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        let mut c: Config = match path().and_then(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t))) {
-            Some((p, text)) => toml::from_str(&text).unwrap_or_else(|_| {
-                // A file that doesn't parse (a typo in a hand edit) would otherwise be overwritten with the defaults
-                // the next time a setting changes. Keep it beside the original so nothing is lost.
-                let _ = std::fs::write(p.with_extension("toml.bad"), &text);
-                Config::default()
-            }),
-            None => Config::default(),
-        };
+        let mut c = path().map(|p| read(&p)).unwrap_or_default();
         c.normalize();
         if c.schema < 1 {
             // RAM's "In use" row used to show "x / y GB"; it is now "Usage" (percent) plus a separate "Used".
@@ -173,15 +170,66 @@ impl Config {
     }
 
     pub fn save(&self) {
+        if KEEP_FILE.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(p) = path() {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
             if let Ok(t) = toml::to_string_pretty(self) {
-                let _ = std::fs::write(p, t);
+                let _ = write_whole(&p, &t);
             }
         }
     }
+}
+
+/// Set when the settings file exists but couldn't be read: saving would replace the user's settings with defaults.
+static KEEP_FILE: AtomicBool = AtomicBool::new(false);
+
+/// A settings file's text. Allows for the byte-order mark and the UTF-16 that some editors save.
+fn decode(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        return String::from_utf16(&units).ok();
+    }
+    String::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes).to_vec()).ok()
+}
+
+fn read(p: &Path) -> Config {
+    // Something else (a virus scanner, a backup tool) can hold the file for a moment at sign-in: try a few times.
+    let mut tries = 0;
+    let bytes = loop {
+        match std::fs::read(p) {
+            Ok(b) => break b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(_) => {
+                KEEP_FILE.store(true, Ordering::Relaxed);
+                return Config::default();
+            }
+        }
+    };
+    decode(&bytes).and_then(|t| toml::from_str(&t).ok()).unwrap_or_else(|| {
+        // A file that doesn't parse (a typo in a hand edit) would otherwise be overwritten with the defaults the next
+        // time a setting changes. Keep it beside the original so nothing is lost.
+        let _ = std::fs::write(p.with_extension("toml.bad"), &bytes);
+        Config::default()
+    })
+}
+
+/// Replaces the file in one step, so a crash or power cut mid-save leaves the old settings rather than half a file.
+fn write_whole(p: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = p.with_extension("toml.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, p)
 }
 
 // ---- Shared live config: the flyout edits it, the widget and sampler thread read it. ----
@@ -214,5 +262,46 @@ pub fn set(c: Config) {
         if let Ok(mut g) = m.lock() {
             *g = c;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hwm-config-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("config.toml")
+    }
+
+    #[test]
+    fn reads_files_saved_with_a_byte_order_mark_or_as_utf16() {
+        let bom = scratch("bom");
+        std::fs::write(&bom, "\u{feff}fahrenheit = true\n").unwrap();
+        assert!(read(&bom).fahrenheit);
+
+        let wide = scratch("utf16");
+        let bytes: Vec<u8> = "\u{feff}fahrenheit = true\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&wide, bytes).unwrap();
+        assert!(read(&wide).fahrenheit);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_kept_aside() {
+        let p = scratch("bad");
+        std::fs::write(&p, "fahrenheit = tru").unwrap();
+        assert!(!read(&p).fahrenheit);
+        assert_eq!(std::fs::read_to_string(p.with_extension("toml.bad")).unwrap(), "fahrenheit = tru");
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_nothing_behind() {
+        let p = scratch("save");
+        std::fs::write(&p, "old").unwrap();
+        write_whole(&p, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert!(!p.with_extension("toml.tmp").exists());
     }
 }

@@ -6,9 +6,8 @@
 //!    source. Nothing here reads a login or token: the installed Claude Code does its own talking.
 //! 2. **The status line relay** (see `shell::claude_setup`): an optional script that saves what Claude Code's
 //!    documented status line hands it. Only terminal sessions run it, but it adds the session's context use and cost.
-use std::io::Read;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -259,7 +258,7 @@ pub fn claude_dir() -> PathBuf {
 }
 
 /// The `claude` command: its usual install spot, then anywhere on the PATH.
-fn find_claude() -> Option<PathBuf> {
+pub fn find_claude() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("USERPROFILE") {
         candidates.push(PathBuf::from(home).join(".local").join("bin").join("claude.exe"));
@@ -274,46 +273,21 @@ fn find_claude() -> Option<PathBuf> {
 ///
 /// Trimmed to start fast and touch nothing else: no connectors (an empty MCP list), no user settings or hooks, no
 /// tools, and no session saved. `/usage` makes no model request, so this costs nothing against your limits.
-fn run_usage(claude: &Path) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Claude Code is started with your ordinary rights, not this app's administrator rights (see `shell::unelevated`).
+pub fn run_usage(claude: &Path) -> Result<String, String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mcp = dir.join("claude-empty-mcp.json");
     if !mcp.exists() {
         std::fs::write(&mcp, "{\"mcpServers\":{}}").map_err(|e| e.to_string())?;
     }
-    let mut child = Command::new(claude)
-        .current_dir(&dir)
-        .args(["-p", "/usage", "--model", "haiku", "--tools", "", "--max-turns", "1", "--no-session-persistence", "--system-prompt", ".", "--strict-mcp-config", "--mcp-config"])
-        .arg(&mcp)
-        .args(["--setting-sources", ""])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut out = child.stdout.take().ok_or("no output")?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > Duration::from_secs(30) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timed out".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    reader.join().map_err(|_| "no output".to_string())
+    let mut args: Vec<&OsStr> = ["-p", "/usage", "--model", "haiku", "--tools", "", "--max-turns", "1", "--no-session-persistence", "--system-prompt", ".", "--strict-mcp-config", "--mcp-config"]
+        .iter()
+        .map(OsStr::new)
+        .collect();
+    args.push(mcp.as_os_str());
+    args.extend(["--setting-sources", ""].map(OsStr::new));
+    crate::shell::unelevated::output(claude, &args, &dir, Duration::from_secs(30))
 }
 
 #[derive(Default)]

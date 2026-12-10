@@ -1,6 +1,7 @@
 //! Minimal NVML binding. nvml.dll ships with the NVIDIA driver (System32), nothing to install.
 use std::ffi::c_void;
 use windows::core::{s, w};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 type Dev = *mut c_void;
@@ -29,6 +30,8 @@ type FnClock = unsafe extern "C" fn(Dev, u32, *mut u32) -> i32;
 type FnMem = unsafe extern "C" fn(Dev, *mut Mem) -> i32;
 
 pub struct Nvml {
+    lib: HMODULE,
+    shutdown: Option<FnInit>,
     handles: Vec<Dev>,
     names: Vec<String>,
     util: FnUtil,
@@ -72,6 +75,7 @@ impl Nvml {
             let clock: FnClock = sym!(s!("nvmlDeviceGetClockInfo"), FnClock);
             let mem: FnMem = sym!(s!("nvmlDeviceGetMemoryInfo"), FnMem);
             let fan = GetProcAddress(lib, s!("nvmlDeviceGetFanSpeed")).map(|p| std::mem::transmute::<_, FnU32>(p));
+            let shutdown = GetProcAddress(lib, s!("nvmlShutdown")).map(|p| std::mem::transmute::<_, FnInit>(p));
 
             if init() != 0 {
                 return None;
@@ -96,7 +100,7 @@ impl Nvml {
                 handles.push(h);
                 names.push(nm);
             }
-            Some(Nvml { handles, names, util, temp, power, clock, mem, fan })
+            Some(Nvml { lib, shutdown, handles, names, util, temp, power, clock, mem, fan })
         }
     }
 
@@ -137,5 +141,17 @@ impl Nvml {
             }
         }
         s
+    }
+}
+
+/// Lets go of NVML so that loading it again (after a driver update) gets the new driver's copy, not the old mapping.
+impl Drop for Nvml {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(f) = self.shutdown {
+                f();
+            }
+            let _ = FreeLibrary(self.lib);
+        }
     }
 }

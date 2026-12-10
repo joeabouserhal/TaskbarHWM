@@ -1,4 +1,5 @@
 //! Catalog of every metric the user can show, and how to format it from a Snapshot.
+use crate::ranges::Ranges;
 use crate::config::Config;
 use crate::sensors::disk::DiskStats;
 use crate::sensors::gpu::GpuStats;
@@ -272,6 +273,42 @@ pub fn countdown(secs: i64) -> String {
     }
 }
 
+/// The number behind a CPU metric.
+pub fn raw(id: &str, snap: &Snapshot) -> Option<f32> {
+    match id {
+        "cpu.usage" => snap.cpu.usage_percent,
+        "cpu.clock" => snap.cpu.clock_mhz,
+        "cpu.temp" => snap.cpu.temp_c,
+        "cpu.power" => snap.cpu.power_w,
+        _ => None,
+    }
+}
+
+/// The number behind a GPU metric (VRAM: bytes in use).
+pub fn gpu_raw(id: &str, g: &GpuStats) -> Option<f32> {
+    match id {
+        "gpu.usage" => g.usage_percent,
+        "gpu.temp" => g.temp_c,
+        "gpu.power" => g.power_w,
+        "gpu.core_clock" => g.core_mhz,
+        "gpu.mem_clock" => g.mem_mhz,
+        "gpu.vram" => g.vram_used.map(|b| b as f32),
+        "gpu.fan" => g.fan_percent,
+        _ => None,
+    }
+}
+
+/// Writes a CPU or GPU number (as [`raw`] / [`gpu_raw`] give it) with its unit.
+pub fn format_raw(id: &str, v: f32, cfg: &Config) -> String {
+    match id {
+        "cpu.clock" | "gpu.core_clock" | "gpu.mem_clock" => clock(v),
+        "cpu.temp" | "gpu.temp" => temp(v, cfg),
+        "cpu.power" | "gpu.power" => format!("{v:.0} W"),
+        "gpu.vram" => format!("{:.1} GB", gib(v as u64)),
+        _ => format!("{v:.0}%"),
+    }
+}
+
 /// Formatted value for a CPU, RAM, network or Claude metric, or None when the sensor isn't available (the UI hides it).
 pub fn value(id: &str, snap: &Snapshot, cfg: &Config) -> Option<String> {
     let c = &snap.claude;
@@ -284,10 +321,7 @@ pub fn value(id: &str, snap: &Snapshot, cfg: &Config) -> Option<String> {
         "claude.week_model" => format!("{:.0}%", c.week_model_now(now)?.1),
         "claude.context" => format!("{:.0}%", c.context_pct?),
         "claude.cost" => format!("${:.2}", c.cost_usd?),
-        "cpu.usage" => format!("{:.0}%", snap.cpu.usage_percent?),
-        "cpu.clock" => clock(snap.cpu.clock_mhz?),
-        "cpu.temp" => temp(snap.cpu.temp_c?, cfg),
-        "cpu.power" => format!("{:.0} W", snap.cpu.power_w?),
+        "cpu.usage" | "cpu.clock" | "cpu.temp" | "cpu.power" => format_raw(id, raw(id, snap)?, cfg),
         "ram.usage" => format!("{:.0}%", snap.ram?.percent),
         "net.down" => rate(snap.net.total(&cfg.net_adapters).0, &cfg.net_unit),
         "net.up" => rate(snap.net.total(&cfg.net_adapters).1, &cfg.net_unit),
@@ -302,18 +336,12 @@ pub fn value(id: &str, snap: &Snapshot, cfg: &Config) -> Option<String> {
 /// Formatted value of a GPU metric for one specific GPU.
 pub fn gpu_value(id: &str, g: &GpuStats, cfg: &Config) -> Option<String> {
     Some(match id {
-        "gpu.usage" => format!("{:.0}%", g.usage_percent?),
-        "gpu.temp" => temp(g.temp_c?, cfg),
-        "gpu.power" => format!("{:.0} W", g.power_w?),
-        "gpu.core_clock" => clock(g.core_mhz?),
-        "gpu.mem_clock" => clock(g.mem_mhz?),
         "gpu.vram" => {
             let (used, total) = (gib(g.vram_used?), gib(g.vram_total?));
             // Integrated graphics reserve well under a gigabyte: keep a decimal so it doesn't read "0 GB".
             if total < 10.0 { format!("{used:.1} / {total:.1} GB") } else { format!("{used:.1} / {total:.0} GB") }
         }
-        "gpu.fan" => format!("{:.0}%", g.fan_percent?),
-        _ => return None,
+        _ => format_raw(id, gpu_raw(id, g)?, cfg),
     })
 }
 
@@ -411,7 +439,8 @@ pub fn visible_kinds(cfg: &Config) -> Vec<Kind> {
     cfg.col_order
         .iter()
         .filter_map(|k| Kind::from_key(k))
-        .filter(|&k| (k == Kind::Disk && !cfg.disks_pinned.is_empty()) || cfg.pinned.iter().filter_map(|i| def(i)).any(|d| d.kind == k))
+        // Only the kinds the hardware rows line up by: disk, network and Claude values sit in their own order.
+        .filter(|&k| cfg.pinned.iter().filter_map(|i| def(i)).any(|d| d.kind == k && matches!(d.section, Section::Cpu | Section::Gpu | Section::Ram)))
         .collect()
 }
 
@@ -673,6 +702,16 @@ pub struct RowData {
     pub frac: Option<f32>,
     /// Draw the bar in the warning color (a nearly full disk).
     pub hot: bool,
+    /// Lowest and highest so far (CPU and GPU rows), shown beside the current value.
+    pub range: Option<(String, String)>,
+}
+
+/// Whose lows and highs a card shows, for its reset button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Device {
+    Cpu,
+    /// Index into the snapshot's graphics cards.
+    Gpu(usize),
 }
 
 pub struct Card {
@@ -682,10 +721,19 @@ pub struct Card {
     pub rows: Vec<RowData>,
     /// Optional hint shown under the rows (clicking it opens settings).
     pub note: Option<&'static str>,
+    /// Set for cards with current / min / max columns.
+    pub reset: Option<Device>,
+}
+
+fn range_text(ranges: &Ranges, device: &str, id: &str, cfg: &Config) -> (String, String) {
+    match ranges.get(device, id) {
+        Some(r) => (format_raw(id, r.min, cfg), format_raw(id, r.max, cfg)),
+        None => ("\u{2013}".to_string(), "\u{2013}".to_string()),
+    }
 }
 
 /// Cards for the flyout: one per section, containing the metrics the user enabled that have data.
-pub fn flyout_cards(cfg: &Config, snap: &Snapshot, cpu_name: &str) -> Vec<Card> {
+pub fn flyout_cards(cfg: &Config, snap: &Snapshot, cpu_name: &str, ranges: &Ranges) -> Vec<Card> {
     let mut cards = Vec::new();
     for (section, title) in [(Section::Cpu, "CPU"), (Section::Gpu, "GPU"), (Section::Ram, "Memory"), (Section::Net, "Network"), (Section::Claude, "Claude")] {
         if section == Section::Gpu {
@@ -698,11 +746,19 @@ pub fn flyout_cards(cfg: &Config, snap: &Snapshot, cpu_name: &str) -> Vec<Card> 
                     .iter()
                     .filter_map(|id| {
                         let d = def(id).filter(|d| d.section == Section::Gpu)?;
-                        Some(RowData { label: d.name.to_string(), value: gpu_value(id, g, cfg)?, frac: gpu_fraction(id, g), hot: false })
+                        let now = gpu_raw(id, g)?;
+                        // The columns are narrow: VRAM shows what is in use, with the card's total beside its name.
+                        let label = match (d.id, g.vram_total) {
+                            ("gpu.vram", Some(total)) => format!("{} ({:.0} GB)", d.name, gib(total).max(1.0)),
+                            _ => d.name.to_string(),
+                        };
+                        let range = Some(range_text(ranges, &crate::ranges::gpu_device(&g.key), d.id, cfg));
+                        Some(RowData { label, value: format_raw(d.id, now, cfg), frac: gpu_fraction(id, g).filter(|_| cfg.cpu_gpu_bars), hot: false, range })
                     })
                     .collect();
                 if !rows.is_empty() {
-                    cards.push(Card { section: Section::Gpu, title: gpu_label(n, i), subtitle: g.name.clone(), rows, note: None });
+                    let reset = snap.gpus.iter().position(|x| x.key == g.key).map(Device::Gpu);
+                    cards.push(Card { section: Section::Gpu, title: gpu_label(n, i), subtitle: g.name.clone(), rows, note: None, reset });
                 }
             }
             continue;
@@ -718,7 +774,9 @@ pub fn flyout_cards(cfg: &Config, snap: &Snapshot, cpu_name: &str) -> Vec<Card> 
                     ("claude.week_model", Some((model, _))) => format!("Weekly ({model})"),
                     _ => d.name.to_string(),
                 };
-                rows.push(RowData { label, value, frac: fraction(id, snap), hot: false });
+                let range = (section == Section::Cpu).then(|| range_text(ranges, crate::ranges::CPU, d.id, cfg));
+                let frac = fraction(id, snap).filter(|_| section != Section::Cpu || cfg.cpu_gpu_bars);
+                rows.push(RowData { label, value, frac, hot: false, range });
             }
         }
         if rows.is_empty() {
@@ -732,7 +790,7 @@ pub fn flyout_cards(cfg: &Config, snap: &Snapshot, cpu_name: &str) -> Vec<Card> 
                     Cli::Failed => "Couldn't read Claude usage. Click for details.",
                     Cli::Checking | Cli::Idle | Cli::Ok => "Reading Claude usage...",
                 };
-                cards.push(Card { section, title: title.to_string(), subtitle: String::new(), rows, note: Some(note) });
+                cards.push(Card { section, title: title.to_string(), subtitle: String::new(), rows, note: Some(note), reset: None });
             }
             continue;
         }
@@ -746,7 +804,8 @@ pub fn flyout_cards(cfg: &Config, snap: &Snapshot, cpu_name: &str) -> Vec<Card> 
             && wants_driver
             && snap.pawn == Some(crate::sensors::cpu_pawnio::Unavailable::NotInstalled))
         .then_some("Temperature and power need the PawnIO driver. Click here to set it up.");
-        cards.push(Card { section, title: title.to_string(), subtitle, rows, note });
+        let reset = (section == Section::Cpu).then_some(Device::Cpu);
+        cards.push(Card { section, title: title.to_string(), subtitle, rows, note, reset });
     }
 
     // Disks: every connected local drive except the ones the user hid.
@@ -756,18 +815,18 @@ pub fn flyout_cards(cfg: &Config, snap: &Snapshot, cpu_name: &str) -> Vec<Card> 
         for d in shown {
             let f = d.fraction();
             let rows = vec![
-                RowData { label: "Usage".to_string(), value: disk_text(d, "percent", false), frac: Some(f), hot: f >= 0.9 },
-                RowData { label: "Used".to_string(), value: disk_text(d, "used_total", false), frac: None, hot: false },
-                RowData { label: "Free".to_string(), value: disk_text(d, "free", true), frac: None, hot: false },
+                RowData { label: "Usage".to_string(), value: disk_text(d, "percent", false), frac: Some(f), hot: f >= 0.9, range: None },
+                RowData { label: "Used".to_string(), value: disk_text(d, "used_total", false), frac: None, hot: false, range: None },
+                RowData { label: "Free".to_string(), value: disk_text(d, "free", true), frac: None, hot: false, range: None },
             ];
-            cards.push(Card { section: Section::Disk, title: d.root.clone(), subtitle: disk_label(d).to_string(), rows, note: None });
+            cards.push(Card { section: Section::Disk, title: d.root.clone(), subtitle: disk_label(d).to_string(), rows, note: None, reset: None });
         }
     } else if !shown.is_empty() {
         let rows: Vec<RowData> = shown
             .iter()
-            .map(|d| RowData { label: disk_name(d), value: disk_text(d, &cfg.disk_style, false), frac: Some(d.fraction()), hot: d.fraction() >= 0.9 })
+            .map(|d| RowData { label: disk_name(d), value: disk_text(d, &cfg.disk_style, false), frac: Some(d.fraction()), hot: d.fraction() >= 0.9, range: None })
             .collect();
-        cards.push(Card { section: Section::Disk, title: "Disks".to_string(), subtitle: String::new(), rows, note: None });
+        cards.push(Card { section: Section::Disk, title: "Disks".to_string(), subtitle: String::new(), rows, note: None, reset: None });
     }
     cards
 }

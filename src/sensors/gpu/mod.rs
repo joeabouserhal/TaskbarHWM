@@ -4,6 +4,7 @@ mod nvml;
 
 use super::pdh::{Counter, Query};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::*;
 
 #[derive(Clone, Debug, Default)]
@@ -48,7 +49,19 @@ struct Adapter {
     adlx_index: Option<usize>,
 }
 
+const RETRY_BASE: Duration = Duration::from_secs(10);
+const RETRY_MAX: Duration = Duration::from_secs(600);
+
 pub struct GpuSampler {
+    /// Kept to ask whether the set of adapters has changed since (a driver update, a GPU reset or a hot-plug).
+    factory: Option<IDXGIFactory1>,
+    /// Consecutive samples in which a vendor library (NVML / ADLX) gave nothing for a GPU it should know.
+    failing: u32,
+    built: Instant,
+    /// How long to wait before starting over again when the last start-over did not help; it doubles each time.
+    retry_wait: Duration,
+    /// Dev override: rebuild every this many seconds (HWM_GPU_REBUILD_SECS), to exercise the rebuild.
+    force_every: Option<Duration>,
     adapters: Vec<Adapter>,
     nvml: Option<nvml::Nvml>,
     adlx: Option<adlx::Adlx>,
@@ -70,8 +83,9 @@ impl GpuSampler {
     pub fn new() -> GpuSampler {
         let nvml = nvml::Nvml::load();
         let mut adapters = Vec::new();
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().ok() };
         unsafe {
-            if let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            if let Some(f) = &factory {
                 let mut i = 0;
                 while let Ok(a) = f.EnumAdapters1(i) {
                     i += 1;
@@ -159,10 +173,50 @@ impl GpuSampler {
             }
             None => (None, None),
         };
-        GpuSampler { adapters, nvml, adlx, q, engine, vram }
+        let force_every = std::env::var("HWM_GPU_REBUILD_SECS").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs);
+        GpuSampler { factory, failing: 0, built: Instant::now(), retry_wait: RETRY_BASE, force_every, adapters, nvml, adlx, q, engine, vram }
+    }
+
+    /// Whether what was set up at the start no longer matches the machine.
+    ///
+    /// A driver update (or a GPU reset) replaces the vendor libraries and the adapters themselves, so the handles, the
+    /// adapter ids and the performance counters held here go stale and every reading disappears. Starting over from
+    /// scratch is what restarting the app does, so this does the same: when Windows says the adapters changed, when
+    /// a vendor library has gone quiet, or when no GPU was found at all (a driver that is still being installed).
+    ///
+    /// `Some(true)` means the reason is a problem that a start-over may not fix (so repeats back off), `Some(false)`
+    /// that Windows reported a real change.
+    fn needs_rebuild(&self) -> Option<bool> {
+        let age = self.built.elapsed();
+        if self.force_every.is_some_and(|d| age >= d) {
+            return Some(false);
+        }
+        // Windows has noticed the adapters changed.
+        if self.factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) && age >= Duration::from_secs(2) {
+            return Some(false);
+        }
+        // Nothing found: try again now and then, in case the driver was missing for a moment.
+        if (self.adapters.is_empty() || self.factory.is_none()) && age >= self.retry_wait.min(Duration::from_secs(30)) {
+            return Some(true);
+        }
+        // A vendor library that returns nothing for a card it knew: three samples in a row.
+        (self.failing >= 3 && age >= self.retry_wait).then_some(true)
     }
 
     pub fn sample(&mut self) -> Vec<GpuStats> {
+        if let Some(unhealthy) = self.needs_rebuild() {
+            let wait = if unhealthy { (self.retry_wait * 2).min(RETRY_MAX) } else { RETRY_BASE };
+            let force_every = self.force_every;
+            // Release the old vendor libraries first, so the new ones are loaded fresh rather than reusing the old mapping.
+            self.nvml = None;
+            self.adlx = None;
+            self.adapters.clear();
+            self.q = None;
+            self.factory = None;
+            *self = GpuSampler::new();
+            self.retry_wait = wait;
+            self.force_every = force_every;
+        }
         // Generic fallback data (any vendor): usage per adapter and dedicated VRAM use.
         let mut usage: HashMap<String, f32> = HashMap::new();
         let mut vram: HashMap<String, u64> = HashMap::new();
@@ -191,7 +245,9 @@ impl GpuSampler {
             }
         }
 
-        self.adapters
+        let mut failed = false;
+        let out: Vec<GpuStats> = self
+            .adapters
             .iter()
             .map(|a| {
                 let key = luid_key(a.luid);
@@ -216,6 +272,7 @@ impl GpuSampler {
                     g.vram_used = s.vram_used.or(g.vram_used);
                     g.vram_total = s.vram_total.or(g.vram_total);
                     g.fan_percent = s.fan_percent;
+                    failed |= s.usage.is_none() && s.temp_c.is_none() && s.core_mhz.is_none();
                 }
                 if let (Some(x), Some(i)) = (&self.adlx, a.adlx_index) {
                     let s = x.read(i);
@@ -224,13 +281,21 @@ impl GpuSampler {
                     g.power_w = s.power_w;
                     g.core_mhz = s.core_mhz;
                     g.mem_mhz = s.mem_mhz;
+                    failed |= s.usage.is_none() && s.temp_c.is_none() && s.core_mhz.is_none();
                 }
+                // An NVIDIA card whose library is missing: it may only be mid-update, so look again later.
+                failed |= a.vendor == Vendor::Nvidia && self.nvml.is_none();
                 // Any driver that reports it through the graphics kernel (AMD, Intel, ...) gets a temperature too.
                 if g.temp_c.is_none() {
                     g.temp_c = a.kmt.as_ref().and_then(|k| k.temperature_c());
                 }
                 g
             })
-            .collect()
+            .collect();
+        self.failing = if failed { self.failing + 1 } else { 0 };
+        if !failed && !out.is_empty() {
+            self.retry_wait = RETRY_BASE;
+        }
+        out
     }
 }

@@ -2,6 +2,7 @@
 
 mod config;
 mod metrics;
+mod ranges;
 mod ui;
 mod sensors;
 mod shell;
@@ -82,6 +83,34 @@ fn dump(path: Option<&str>) {
     }
 }
 
+fn verify_unelevated() -> String {
+    use std::ffi::OsStr;
+    let root = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    let elevated = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() };
+    let mut out = format!("this process is administrator: {elevated}
+");
+    let args = [OsStr::new("/groups")];
+    let child = shell::unelevated::output(&root.join("System32").join("whoami.exe"), &args, &root, Duration::from_secs(10));
+    match child {
+        Ok(text) => {
+            let label = text.lines().find(|l| l.contains("Mandatory Label")).unwrap_or("no integrity label printed");
+            out += &format!("child: {}
+", label.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        Err(e) => out += &format!("child failed: {e}
+"),
+    }
+    out += &match sensors::claude::find_claude().map(|c| sensors::claude::run_usage(&c)) {
+        None => "claude: not installed
+".to_string(),
+        Some(Ok(text)) => format!("claude: {} lines, first: {}
+", text.lines().count(), text.lines().next().unwrap_or("")),
+        Some(Err(e)) => format!("claude failed: {e}
+"),
+    };
+    out
+}
+
 fn main() {
     install_crash_log();
     let args: Vec<String> = std::env::args().collect();
@@ -92,6 +121,14 @@ fn main() {
                 let _ = std::fs::write(path, report);
             }
             None => print!("{report}"),
+        }
+        return;
+    }
+    // `--verify-unelevated <file>`: shows what rights a program started for the user gets, and that its output comes back.
+    if let Some(i) = args.iter().position(|a| a == "--verify-unelevated") {
+        let report = verify_unelevated();
+        if let Some(path) = args.get(i + 1) {
+            let _ = std::fs::write(path, report);
         }
         return;
     }

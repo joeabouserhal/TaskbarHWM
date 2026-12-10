@@ -13,15 +13,16 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
 
-use super::gfx::color;
 use super::gpu_surface::{GpuGfx, GpuSurface};
 use super::theme::Theme;
 use super::widget::WM_CONFIG;
+use crate::metrics::Device;
+use crate::ranges;
 use crate::config::{self, Config};
 use crate::metrics::{self, Card, Section, METRICS};
 use crate::sensors::cpu_pawnio::Unavailable;
@@ -34,7 +35,10 @@ use crate::shell::displays;
 use crate::shell::setup::{self, SetupState};
 
 // Layout, in DIPs.
-const WIDTH: f32 = 340.0;
+const WIDTH: f32 = 360.0;
+/// Cards with current / min / max: the width of each of the three columns, and the height of their heading row.
+const VAL_COL_W: f32 = 66.0;
+const COLS_H: f32 = 20.0;
 /// Settings: a navigation column on the left and up to two columns of cards beside it.
 const SETTINGS_WIDTH: f32 = PAD + NAV_W + PAD + 2.0 * COL_W + PAD + PAD;
 const NAV_W: f32 = 156.0;
@@ -184,6 +188,8 @@ enum Action {
     OpenFolder,
     /// Open the project page in the browser.
     OpenUrl,
+    /// Start a device's min and max over.
+    ResetRanges(Device),
     Toggle(&'static str, Target),
     Fahrenheit(bool),
     Interval(u32),
@@ -194,6 +200,8 @@ enum Action {
     Labels(&'static str),
     /// Taskbar row labels in a badge, or plain.
     Badge(bool),
+    /// Progress bars on the CPU and GPU cards of the flyout.
+    CpuGpuBars(bool),
     /// Toggle disk `index` (into the live disk list) for the flyout or the taskbar.
     DiskToggle(usize, Target),
     /// How disk space is shown: "used_total", "percent" or "free".
@@ -394,6 +402,17 @@ fn make_fmts(dw: &IDWriteFactory) -> Result<Fmts> {
     Ok(fm)
 }
 
+/// Top edge of the display holding this point. Screen coordinates are negative on a display above the main one.
+fn screen_top(x: i32, y: i32) -> i32 {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let monitor = MonitorFromPoint(windows::Win32::Foundation::POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut mi);
+    }
+    mi.rcMonitor.top
+}
+
 fn open(p: OpenParams) -> Result<()> {
     // Opening the flyout is a good moment for fresh Claude numbers (the poller ignores this when it just read them).
     crate::sensors::claude::request_refresh();
@@ -445,7 +464,7 @@ fn open(p: OpenParams) -> Result<()> {
             x: p.anchor_x,
             final_y: p.taskbar_top - 200,
             taskbar_top: p.taskbar_top,
-            max_h_dip: (p.taskbar_top as f32 - gap - SCREEN_MARGIN * p.scale) / p.scale,
+            max_h_dip: ((p.taskbar_top - screen_top(p.anchor_x, p.taskbar_top)) as f32 - gap - SCREEN_MARGIN * p.scale) / p.scale,
             opened: Instant::now(),
             page: start_page,
             tab: Tab::General,
@@ -612,18 +631,23 @@ impl<'a> Painter<'a> {
 
     /// A value right-aligned in `r`, with its unit ("GHz", "%", "GB") smaller and muted, on the number's baseline.
     fn value(&self, s: &str, r: D2D_RECT_F) {
+        self.value_toned(s, r, self.t.text);
+    }
+
+    /// [`Painter::value`] with the number in another color (the quieter min and max columns).
+    fn value_toned(&self, s: &str, r: D2D_RECT_F, tone: D2D1_COLOR_F) {
         let fm = self.fm;
         let (num, unit) = metrics::split_unit(s);
         let Some((unit, spaced)) = unit else {
-            self.text(s, &fm.value, r, self.t.text);
+            self.text(s, &fm.value, r, tone);
             return;
         };
         let h = r.bottom - r.top;
         let (unit_w, _) = self.measure_text(unit, &fm.unit, h);
         let dy = self.measure_text("0", &fm.value, h).1 - self.measure_text("0", &fm.unit, h).1;
         let gap = if spaced { 2.5 } else { 0.5 };
-        self.text(num, &fm.value, D2D_RECT_F { right: r.right - unit_w - gap, ..r }, self.t.text);
-        let (a, b) = (self.t.text, self.t.text_secondary);
+        self.text(num, &fm.value, D2D_RECT_F { right: r.right - unit_w - gap, ..r }, tone);
+        let (a, b) = (tone, self.t.text_secondary);
         let muted = D2D1_COLOR_F { r: a.r + (b.r - a.r) * 0.7, g: a.g + (b.g - a.g) * 0.7, b: a.b + (b.b - a.b) * 0.7, a: a.a + (b.a - a.a) * 0.7 };
         self.text(unit, &fm.unit, D2D_RECT_F { top: r.top + dy, bottom: r.bottom + dy, ..r }, muted);
     }
@@ -683,7 +707,7 @@ impl<'a> Painter<'a> {
     fn chip_strip(&mut self, x0: f32, y: f32, list: ListKind, items: &[(&'static str, &'static str, bool, Option<Section>)]) {
         const GAP: f32 = 6.0;
         let widths: Vec<f32> =
-            items.iter().map(|(_, label, _, icon)| self.text_width(label, &self.fm.seg) + 24.0 + if icon.is_some() { 22.0 } else { 0.0 }).collect();
+            items.iter().map(|(_, label, _, icon)| self.text_width(label, &self.fm.seg) + if icon.is_some() { 46.0 } else { 20.0 }).collect();
         let drag = self.drag.filter(|d| d.list == list && d.from < items.len());
         let mut order: Vec<usize> = (0..items.len()).collect();
         if let Some(d) = drag {
@@ -723,7 +747,7 @@ impl<'a> Painter<'a> {
             let left = (d.x - d.grab).clamp(x0, (end - widths[d.from]).max(x0));
             let r = rect(left, y - 2.0, left + widths[d.from], y + CHIP_H + 2.0);
             self.fill(r, 6.0, self.t.accent);
-            self.chip_content(r, items[d.from].1, items[d.from].3, color(255, 255, 255, 1.0));
+            self.chip_content(r, items[d.from].1, items[d.from].3, self.t.on_accent);
         }
     }
 
@@ -765,7 +789,7 @@ impl<'a> Painter<'a> {
             c.a = 0.88;
         }
         self.fill(r, 4.0, c);
-        self.text(label, &self.fm.seg, r, color(255, 255, 255, 1.0));
+        self.text(label, &self.fm.seg, r, self.t.on_accent);
     }
 
     /// WinUI-style toggle switch, 40x20.
@@ -780,7 +804,7 @@ impl<'a> Painter<'a> {
                 c.a = 0.88;
             }
             self.fill(r, 10.0, c);
-            self.circle(x + 30.0, cy, if hov { 7.0 } else { 6.0 }, color(255, 255, 255, 1.0));
+            self.circle(x + 30.0, cy, if hov { 7.0 } else { 6.0 }, self.t.on_accent);
         } else {
             if hov {
                 self.fill(r, 10.0, self.t.hover_fill);
@@ -795,7 +819,9 @@ impl<'a> Painter<'a> {
         let mut c = self.t.accent;
         c.a = 0.4;
         self.fill(rect(x, y, x + 40.0, y + 20.0), 10.0, c);
-        self.circle(x + 30.0, y + 10.0, 6.0, color(255, 255, 255, 0.75));
+        let mut knob = self.t.on_accent;
+        knob.a = 0.75;
+        self.circle(x + 30.0, y + 10.0, 6.0, knob);
     }
 
     /// "-  value  +" spin control, right-aligned at `right`. A button is `None` when its limit is reached.
@@ -833,7 +859,7 @@ impl<'a> Painter<'a> {
             self.hit(r, *a);
             if *selected {
                 self.fill(r, 4.0, self.t.accent);
-                self.text(label, &self.fm.seg, r, color(255, 255, 255, 1.0));
+                self.text(label, &self.fm.seg, r, self.t.on_accent);
             } else {
                 if self.hovered(self.map(r)) {
                     self.fill(r, 4.0, self.t.hover_fill);
@@ -844,11 +870,11 @@ impl<'a> Painter<'a> {
     }
 }
 
-/// Opens a folder or web address with whatever Windows has registered for it.
+/// Opens a folder or web address with whatever Windows has registered for it. It goes through Explorer, which hands it
+/// to the running desktop, so a browser doesn't start with this app's administrator rights.
 fn open_with_shell(target: &str) {
-    unsafe {
-        ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let _ = std::process::Command::new(std::path::PathBuf::from(windows).join("explorer.exe")).arg(target).spawn();
 }
 
 fn header(p: &mut Painter, page: Page) {
@@ -868,7 +894,8 @@ fn header(p: &mut Painter, page: Page) {
 fn card_height(c: &Card) -> f32 {
     let rows: f32 = c.rows.iter().map(|r| ROW_H + if r.frac.is_some() { BAR_EXTRA } else { 0.0 }).sum();
     let note = if c.note.is_some() { NOTE_H + 4.0 } else { 0.0 };
-    10.0 + CARD_TITLE_H + 2.0 + rows + note + 10.0
+    let columns = if c.reset.is_some() { COLS_H } else { 0.0 };
+    10.0 + CARD_TITLE_H + 2.0 + columns + rows + note + 10.0
 }
 
 /// Dashboard page body. Returns the content height.
@@ -886,9 +913,34 @@ fn dashboard_body(p: &mut Painter, cards: &[Card]) -> f32 {
             p.text(&c.subtitle, &fm.subtitle, rect(x0 + 62.0, ty, x1, ty + CARD_TITLE_H), p.t.text_secondary);
         }
         let mut ry = ty + CARD_TITLE_H + 2.0;
+        // Right edges of the current, min and max columns.
+        let cols = [x1 - 2.0 * VAL_COL_W, x1 - VAL_COL_W, x1];
+        if let Some(device) = c.reset {
+            let button = rect(x0, ry, x0 + 60.0, ry + COLS_H - 2.0);
+            p.hit(button, Action::ResetRanges(device));
+            p.fill(button, 4.0, p.t.track);
+            if p.hovered(p.map(button)) {
+                p.fill(button, 4.0, p.t.hover_fill);
+            }
+            p.text("\u{21BA} Reset", &fm.seg, button, p.t.text);
+            for (right, title) in cols.iter().zip(["Current", "Min", "Max"]) {
+                p.text(title, &fm.unit, rect(right - VAL_COL_W, ry, *right, ry + COLS_H - 2.0), p.t.text_secondary);
+            }
+            ry += COLS_H;
+        }
         for r in &c.rows {
-            p.text(&r.label, &fm.row_label, rect(x0, ry, x1 - 92.0, ry + ROW_H), p.t.text_secondary);
-            p.value(&r.value, rect(x0 + 100.0, ry, x1, ry + ROW_H));
+            match &r.range {
+                Some((min, max)) => {
+                    p.text(&r.label, &fm.row_label, rect(x0, ry, cols[0] - VAL_COL_W + 8.0, ry + ROW_H), p.t.text_secondary);
+                    p.value(&r.value, rect(cols[0] - VAL_COL_W, ry, cols[0], ry + ROW_H));
+                    p.value_toned(min, rect(cols[1] - VAL_COL_W, ry, cols[1], ry + ROW_H), p.t.text_secondary);
+                    p.value_toned(max, rect(cols[2] - VAL_COL_W, ry, cols[2], ry + ROW_H), p.t.text_secondary);
+                }
+                None => {
+                    p.text(&r.label, &fm.row_label, rect(x0, ry, x1 - 92.0, ry + ROW_H), p.t.text_secondary);
+                    p.value(&r.value, rect(x0 + 100.0, ry, x1, ry + ROW_H));
+                }
+            }
             ry += ROW_H;
             if let Some(f) = r.frac {
                 p.fill(rect(x0, ry, x1, ry + 4.0), 2.0, p.t.track);
@@ -1057,7 +1109,7 @@ fn general_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config, view: &Vi
 fn customization_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config) -> f32 {
     let fm = p.fm;
     let rh = p.rh();
-    let h = 10.0 + CARD_TITLE_H + 2.0 + 3.0 * rh + 10.0;
+    let h = 10.0 + CARD_TITLE_H + 2.0 + 4.0 * rh + 10.0;
     p.card(x, y, w, h);
     let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
     let ty = y + 10.0;
@@ -1070,7 +1122,7 @@ fn customization_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config) -> 
     p.segmented(
         x1,
         ry + (rh - 28.0) / 2.0,
-        66.0,
+        76.0,
         &[
             ("Icon", style == "icon", Action::Labels("icon")),
             ("Label", style == "text", Action::Labels("text")),
@@ -1083,6 +1135,10 @@ fn customization_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config) -> 
     p.toggle(x1 - 40.0, ry + (rh - 20.0) / 2.0, cfg.label_badge, Action::Badge(!cfg.label_badge));
     ry += rh;
 
+    p.text("CPU and GPU progress bars", &fm.label, rect(x0, ry, x1 - 50.0, ry + rh), p.t.text);
+    p.toggle(x1 - 40.0, ry + (rh - 20.0) / 2.0, cfg.cpu_gpu_bars, Action::CpuGpuBars(!cfg.cpu_gpu_bars));
+    ry += rh;
+
     // Lower tint opacity = more see-through. Buckets so a hand-edited value still highlights the nearest one.
     p.text("Transparency", &fm.label, rect(x0, ry, x0 + 80.0, ry + rh), p.t.text);
     let bucket = if cfg.tint <= 120 { 0 } else if cfg.tint <= 180 { 1 } else { 2 };
@@ -1093,6 +1149,13 @@ fn customization_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config) -> 
         &[("Clear", bucket == 0, Action::Tint(96)), ("Normal", bucket == 1, Action::Tint(150)), ("Frosted", bucket == 2, Action::Tint(205))],
     );
     h
+}
+
+/// A graphics card's name without the maker and trademark marks, so the model fits beside the two toggles.
+fn short_gpu_name(name: &str) -> String {
+    let clean = name.replace("(R)", "").replace("(TM)", "");
+    let short = ["NVIDIA ", "AMD ", "Intel "].iter().find_map(|maker| clean.strip_prefix(maker)).unwrap_or(&clean);
+    short.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Which graphics cards appear in the flyout and on the taskbar. Only offered when there are several.
@@ -1111,7 +1174,7 @@ fn gpus_card(p: &mut Painter, x: f32, y: f32, w: f32, view: &View) -> f32 {
     p.text("Taskbar", &fm.small, rect(pin_x - 14.0, ty, pin_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
     let mut ry = ty + CARD_TITLE_H + 2.0;
     for (i, g) in view.gpus.iter().enumerate() {
-        p.text(&g.name, &fm.row_label, rect(x0, ry, fly_x - 10.0, ry + rh), p.t.text);
+        p.text(&short_gpu_name(&g.name), &fm.row_label, rect(x0, ry, fly_x - 10.0, ry + rh), p.t.text);
         let toggle_y = ry + (rh - 20.0) / 2.0;
         p.toggle(fly_x, toggle_y, !g.hidden_in_flyout, Action::GpuToggle(i, Target::Flyout));
         p.toggle(pin_x, toggle_y, g.on_taskbar, Action::GpuToggle(i, Target::Pinned));
@@ -1191,7 +1254,7 @@ fn claude_usage_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config, view
         Cli::NoLimits => (
             p.t.warn,
             "No usage limits",
-            "Claude Code isn't signed in with a Pro, Max or Ultra plan (for example it uses an API key), so there are no limits to show.".into(),
+            "Claude Code is signed out or uses an API key. Run claude in a terminal and /login with your Claude plan.".into(),
         ),
         // /usage couldn't be read (Claude Code missing, or its output changed): numbers from the terminal connection, if
         // there are any, take over.
@@ -1427,7 +1490,7 @@ fn layout_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config) -> f32 {
     let cols: Vec<(&'static str, &'static str, bool, Option<Section>)> =
         metrics::visible_kinds(cfg).into_iter().map(|k| (k.key(), k.label(), true, None)).collect();
     if cols.is_empty() {
-        p.text("Turn on Taskbar for some metrics above to arrange them.", &fm.label, rect(chip_x, col_y, x1, col_y + crh), p.t.text_secondary);
+        p.text("Put a CPU, GPU or memory metric on the taskbar.", &fm.label, rect(chip_x, col_y, x1, col_y + crh), p.t.text_secondary);
     } else {
         p.chip_strip(chip_x, col_y + (crh - CHIP_H) / 2.0, ListKind::Cols, &cols);
     }
@@ -1707,7 +1770,7 @@ impl Fly {
     /// Re-measures the page, resizes the window to fit (scrolling when it can't), and redraws.
     fn render(&mut self) {
         let cfg = config::get();
-        let cards = metrics::flyout_cards(&cfg, &self.snap, &self.cpu_name);
+        let cards = metrics::flyout_cards(&cfg, &self.snap, &self.cpu_name, &ranges::current());
         let content_h = self.content_height(&cfg, &cards);
         let win_h = (BODY_TOP + content_h).min(self.max_h_dip);
         let body_bottom = win_h;
@@ -1805,8 +1868,18 @@ impl Fly {
         let mut cfg = config::get();
         match a {
             Action::Chip(..) => {}
+            Action::ResetRanges(device) => {
+                let name = match device {
+                    Device::Cpu => Some(ranges::CPU.to_string()),
+                    Device::Gpu(i) => self.snap.gpus.get(i).map(|g| ranges::gpu_device(&g.key)),
+                };
+                if let Some(name) = name {
+                    ranges::restart(&name, &self.snap);
+                }
+            }
             Action::Labels(l) => cfg.label_style = l.to_string(),
             Action::Badge(b) => cfg.label_badge = b,
+            Action::CpuGpuBars(b) => cfg.cpu_gpu_bars = b,
             Action::DiskStyle(st) => cfg.disk_style = st.to_string(),
             Action::DiskLayout(l) => cfg.disk_layout = l.to_string(),
             Action::NetUnit(u) => cfg.net_unit = u.to_string(),
@@ -1966,7 +2039,7 @@ impl Fly {
                 super::backdrop::apply(self.hwnd, self.theme.dark, t);
             }
         }
-        if !matches!(a, Action::Chip(..) | Action::OpenSettings | Action::Back | Action::Tab(_) | Action::OpenTab(_) | Action::ClaudeConnect | Action::ClaudeDisconnect | Action::OpenFolder | Action::OpenUrl | Action::Autostart(_) | Action::InstallPawn) {
+        if !matches!(a, Action::Chip(..) | Action::OpenSettings | Action::Back | Action::Tab(_) | Action::OpenTab(_) | Action::ClaudeConnect | Action::ClaudeDisconnect | Action::OpenFolder | Action::OpenUrl | Action::Autostart(_) | Action::InstallPawn | Action::ResetRanges(_)) {
             config::set(cfg);
             unsafe {
                 let _ = PostMessageW(Some(self.widget), WM_CONFIG, WPARAM(0), LPARAM(0));
@@ -2016,6 +2089,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if std::env::var_os("HWM_KEEP_OPEN").is_none() {
                 close(true);
             }
+            return LRESULT(0);
+        }
+        // Alt+F4: close it properly, not just the window out from under the state.
+        WM_CLOSE => {
+            close(false);
             return LRESULT(0);
         }
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
@@ -2105,4 +2183,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_names_lose_the_maker_and_trademarks() {
+        assert_eq!(short_gpu_name("NVIDIA GeForce RTX 5070"), "GeForce RTX 5070");
+        assert_eq!(short_gpu_name("AMD Radeon(TM) Graphics"), "Radeon Graphics");
+        assert_eq!(short_gpu_name("Intel(R) UHD Graphics 770"), "UHD Graphics 770");
+    }
 }

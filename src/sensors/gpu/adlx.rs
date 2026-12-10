@@ -5,6 +5,7 @@
 use std::ffi::{c_void, CStr};
 
 use windows::core::{s, w};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 type Obj = *mut c_void;
@@ -49,6 +50,9 @@ struct Gpu {
 }
 
 pub struct Adlx {
+    lib: HMODULE,
+    terminate: Option<unsafe extern "C" fn() -> i32>,
+    list: Obj,
     perf: Obj,
     gpus: Vec<Gpu>,
 }
@@ -100,7 +104,8 @@ impl Adlx {
                     integrated: kind == GPUTYPE_INTEGRATED,
                 });
             }
-            (!gpus.is_empty()).then_some(Adlx { perf, gpus })
+            let terminate = GetProcAddress(lib, s!("ADLXTerminate")).map(|p| std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(p));
+            (!gpus.is_empty()).then_some(Adlx { lib, terminate, list, perf, gpus })
         }
     }
 
@@ -136,5 +141,24 @@ impl Adlx {
             entry::<FnRelease>(m, REL)(m);
         }
         out
+    }
+}
+
+/// Lets go of ADLX so that loading it again (after a driver update) gets the new driver's copy.
+impl Drop for Adlx {
+    fn drop(&mut self) {
+        unsafe {
+            // Give back every object that was acquired (the system object itself is not reference counted: ADLXTerminate
+            // ends it), then shut the library down.
+            for g in &self.gpus {
+                entry::<FnRelease>(g.obj, REL)(g.obj);
+            }
+            entry::<FnRelease>(self.perf, REL)(self.perf);
+            entry::<FnRelease>(self.list, REL)(self.list);
+            if let Some(f) = self.terminate {
+                f();
+            }
+            let _ = FreeLibrary(self.lib);
+        }
     }
 }
