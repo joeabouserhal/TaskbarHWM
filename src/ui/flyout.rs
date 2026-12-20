@@ -1,12 +1,14 @@
 //! The flyout that opens above the taskbar widget: acrylic backdrop, a dashboard page with one card per
-//! hardware section, and a settings page where the user picks what to show and where.
+//! hardware section, and the settings pages (see [`settings`]) where the user picks what to show and how it looks.
 //!
 //! Drawing is immediate-mode: each frame the page layout runs against a `Painter`, which both draws the
 //! controls and records their clickable regions. A dry run (no device context) measures the content first.
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::*;
@@ -18,6 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
 
+use super::fonts;
 use super::gpu_surface::{GpuGfx, GpuSurface};
 use super::theme::Theme;
 use super::widget::WM_CONFIG;
@@ -34,16 +37,17 @@ use crate::shell::claude_setup;
 use crate::shell::displays;
 use crate::shell::setup::{self, SetupState};
 
+mod settings;
+
 // Layout, in DIPs.
 const WIDTH: f32 = 360.0;
 /// Cards with current / min / max: the width of each of the three columns, and the height of their heading row.
-const VAL_COL_W: f32 = 66.0;
+const VAL_COL_W: f32 = 72.0;
 const COLS_H: f32 = 20.0;
-/// Settings: a navigation column on the left and up to two columns of cards beside it.
-const SETTINGS_WIDTH: f32 = PAD + NAV_W + PAD + 2.0 * COL_W + PAD + PAD;
+/// Settings: a navigation column on the left and the page beside it.
+const SETTINGS_WIDTH: f32 = CONTENT_X + settings::CONTENT_W + PAD;
 const NAV_W: f32 = 156.0;
 const NAV_ITEM_H: f32 = 34.0;
-const COL_W: f32 = 272.0;
 const CONTENT_X: f32 = PAD + NAV_W + PAD;
 const PAD: f32 = 12.0;
 const CARD_PAD: f32 = 14.0;
@@ -51,7 +55,6 @@ const HEADER_H: f32 = 40.0;
 const BODY_TOP: f32 = PAD + HEADER_H;
 const CARD_TITLE_H: f32 = 24.0;
 const ROW_H: f32 = 24.0;
-const SET_ROW_H: f32 = 34.0;
 const BAR_EXTRA: f32 = 8.0;
 const NOTE_H: f32 = 32.0;
 const CARD_GAP: f32 = 8.0;
@@ -61,9 +64,10 @@ const SCREEN_MARGIN: f32 = 16.0;
 const SLIDE: f32 = 20.0;
 const ANIM: Duration = Duration::from_millis(220);
 const TIMER_ANIM: usize = 1;
+/// Blinks the cursor in the font search box.
+const TIMER_CARET: usize = 2;
 const WHEEL_STEP: f32 = 48.0;
 const CHIP_H: f32 = 28.0;
-const CHIP_ROW_H: f32 = 42.0;
 
 pub struct OpenParams<'a> {
     /// Left edge of the widget, in screen pixels.
@@ -93,18 +97,20 @@ fn page_width(p: Page) -> f32 {
     }
 }
 
-/// The pages of the settings window, listed in its navigation column: General and Appearance, then one page for each
-/// kind of metric.
+/// The pages of the settings window, listed in its navigation column: how the app behaves and looks, then one page for
+/// each kind of metric, then About.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     General,
     Appearance,
+    Widget,
     Cpu,
     Gpu,
     Memory,
     Disks,
     Network,
     Claude,
+    About,
 }
 
 enum NavIcon {
@@ -113,19 +119,21 @@ enum NavIcon {
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [Tab::General, Tab::Appearance, Tab::Cpu, Tab::Gpu, Tab::Memory, Tab::Disks, Tab::Network, Tab::Claude];
+    const ALL: [Tab; 10] = [Tab::General, Tab::Appearance, Tab::Widget, Tab::Cpu, Tab::Gpu, Tab::Memory, Tab::Disks, Tab::Network, Tab::Claude, Tab::About];
     const METRICS: [Tab; 6] = [Tab::Cpu, Tab::Gpu, Tab::Memory, Tab::Disks, Tab::Network, Tab::Claude];
 
     fn label(self) -> &'static str {
         match self {
             Tab::General => "General",
             Tab::Appearance => "Appearance",
+            Tab::Widget => "Widget",
             Tab::Cpu => "CPU",
             Tab::Gpu => "GPU",
             Tab::Memory => "Memory",
             Tab::Disks => "Disks",
             Tab::Network => "Network",
             Tab::Claude => "Claude",
+            Tab::About => "About",
         }
     }
 
@@ -133,12 +141,14 @@ impl Tab {
         match self {
             Tab::General => NavIcon::Glyph("\u{E713}"),
             Tab::Appearance => NavIcon::Glyph("\u{E771}"),
+            Tab::Widget => NavIcon::Glyph("\u{E90E}"),
             Tab::Cpu => NavIcon::Section(Section::Cpu),
             Tab::Gpu => NavIcon::Section(Section::Gpu),
             Tab::Memory => NavIcon::Section(Section::Ram),
             Tab::Disks => NavIcon::Section(Section::Disk),
             Tab::Network => NavIcon::Section(Section::Net),
             Tab::Claude => NavIcon::Section(Section::Claude),
+            Tab::About => NavIcon::Glyph("\u{E946}"),
         }
     }
 }
@@ -173,6 +183,10 @@ enum Action {
     Back,
     /// Switch the settings page to this tab.
     Tab(Tab),
+    /// Show the list of fonts.
+    PickFont,
+    /// Use font `index` of the installed ones (0 = the system font).
+    SetFont(usize),
     /// Open the settings page on this tab (from a note on the dashboard).
     OpenTab(Tab),
     /// Add TaskbarHWM to Claude Code's status line, or take it out again.
@@ -243,6 +257,11 @@ struct Fmts {
     value_c: IDWriteTextFormat,
     /// Left-aligned label that ends in an ellipsis when it doesn't fit (long volume names).
     row_label: IDWriteTextFormat,
+    /// Settings: the heading over a group, a setting's name and the line about it (both end in an ellipsis).
+    group: IDWriteTextFormat,
+    row_title: IDWriteTextFormat,
+    desc: IDWriteTextFormat,
+    icon_small: IDWriteTextFormat,
 }
 
 // Field order matters: the surface must drop before the device that created it.
@@ -264,6 +283,18 @@ struct Fly {
     page: Page,
     /// Which tab of the settings page is showing.
     tab: Tab,
+    /// The Font setting `fmts` were made for.
+    font: String,
+    /// The list of fonts is open, over the Appearance page.
+    picking: bool,
+    /// What has been typed to narrow the list down.
+    query: String,
+    /// Whether the cursor in the search box is in the visible half of its blink.
+    caret: bool,
+    /// Installed fonts, read the first time the list is opened.
+    fonts: Rc<Vec<String>>,
+    /// Formats for writing font names in their own font, made as they come into view.
+    samples: RefCell<HashMap<String, IDWriteTextFormat>>,
     /// The last thing that went wrong when connecting Claude Code, shown on the Claude page.
     claude_msg: Option<String>,
     /// What the page shows for the connection until the next reading confirms it (so a click feels instant).
@@ -363,10 +394,11 @@ fn make_fmt(dw: &IDWriteFactory, family: PCWSTR, size: f32, weight: DWRITE_FONT_
     }
 }
 
-fn make_fmts(dw: &IDWriteFactory) -> Result<Fmts> {
-    let text = w!("Segoe UI Variable Text");
+fn make_fmts(dw: &IDWriteFactory, font: &str) -> Result<Fmts> {
+    let (text_family, title_family) = (fonts::text_family(font), fonts::title_family(font));
+    let text = PCWSTR(text_family.as_ptr());
     let fm = Fmts {
-        title: make_fmt(dw, w!("Segoe UI Variable Display"), 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        title: make_fmt(dw, PCWSTR(title_family.as_ptr()), 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         card_title: make_fmt(dw, text, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         label: make_fmt(dw, text, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
         value: make_fmt(dw, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -379,23 +411,22 @@ fn make_fmts(dw: &IDWriteFactory) -> Result<Fmts> {
         status: make_fmt(dw, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         value_c: make_fmt(dw, text, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
         row_label: make_fmt(dw, text, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+        group: make_fmt(dw, text, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        row_title: make_fmt(dw, text, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+        desc: make_fmt(dw, text, 11.5, DWRITE_FONT_WEIGHT_NORMAL)?,
+        icon_small: make_fmt(dw, w!("Segoe Fluent Icons"), 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
     };
     unsafe {
         fm.value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         fm.unit.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
         fm.subtitle.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        fm.subtitle.SetTrimming(
-            &DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 },
-            None,
-        )?;
-        let ellipsis = dw.CreateEllipsisTrimmingSign(&fm.row_label)?;
-        fm.row_label.SetTrimming(
-            &DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 },
-            &ellipsis,
-        )?;
+        for f in [&fm.subtitle, &fm.row_label, &fm.row_title, &fm.desc] {
+            let ellipsis = dw.CreateEllipsisTrimmingSign(f)?;
+            f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &ellipsis)?;
+        }
         fm.note.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
         fm.note.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-        for f in [&fm.small, &fm.seg, &fm.icon, &fm.value_c] {
+        for f in [&fm.small, &fm.seg, &fm.icon, &fm.icon_small, &fm.value_c] {
             f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         }
     }
@@ -456,7 +487,13 @@ fn open(p: OpenParams) -> Result<()> {
             widget: p.widget,
             surface,
             _gfx: gfx,
-            fmts: make_fmts(p.dwrite)?,
+            fmts: make_fmts(p.dwrite, &config::get().font)?,
+            font: config::get().font,
+            picking: false,
+            query: String::new(),
+            caret: true,
+            fonts: Rc::default(),
+            samples: RefCell::default(),
             cpu_name: crate::sensors::cpu::cpu_name(),
             snap: p.snap.clone(),
             theme: p.theme,
@@ -511,8 +548,8 @@ struct Painter<'a> {
     body_bottom: f32,
     width: f32,
     in_body: bool,
-    /// Extra height added to every settings row, so a column of cards can be stretched to end flush with its neighbours.
-    row_extra: f32,
+    /// Where formats for font names are kept (None when only measuring).
+    samples: Option<&'a RefCell<HashMap<String, IDWriteTextFormat>>>,
     hits: Vec<Hit>,
     dw: &'a IDWriteFactory,
     drag: Option<Drag>,
@@ -520,14 +557,9 @@ struct Painter<'a> {
 }
 
 impl<'a> Painter<'a> {
-    /// Height of one settings row.
-    fn rh(&self) -> f32 {
-        SET_ROW_H + self.row_extra
-    }
-
     fn new(dc: Option<&'a ID2D1DeviceContext>, t: Theme, fm: &'a Fmts, dw: &'a IDWriteFactory, drag: Option<Drag>, mouse: Option<(f32, f32)>, scroll: f32, body_bottom: f32, width: f32) -> Self {
         let brush = dc.and_then(|d| unsafe { d.CreateSolidColorBrush(&t.text, None).ok() });
-        Painter { dc, brush, t, fm, mouse, scroll, body_bottom, width, in_body: false, row_extra: 0.0, hits: Vec::new(), dw, drag, drag_target: None }
+        Painter { dc, brush, t, fm, mouse, scroll, body_bottom, width, in_body: false, samples: None, hits: Vec::new(), dw, drag, drag_target: None }
     }
 
     /// Content coordinates -> window coordinates.
@@ -613,6 +645,29 @@ impl<'a> Painter<'a> {
             let wide: Vec<u16> = s.encode_utf16().collect();
             unsafe { dc.DrawText(&wide, f, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
         }
+    }
+
+    /// Height of `s` wrapped to `width`.
+    fn wrapped_height(&self, s: &str, f: &IDWriteTextFormat, width: f32) -> f32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(l) = self.dw.CreateTextLayout(&wide, f, width, 1000.0) else { return 30.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            m.height.ceil()
+        }
+    }
+
+    /// A format that writes in `family` (empty = the system font), for showing a font's name in itself.
+    fn sample(&self, family: &str) -> Option<IDWriteTextFormat> {
+        let cache = self.samples?;
+        if let Some(f) = cache.borrow().get(family) {
+            return Some(f.clone());
+        }
+        let name: HSTRING = fonts::text_family(family);
+        let f = make_fmt(self.dw, PCWSTR(name.as_ptr()), 14.0, DWRITE_FONT_WEIGHT_NORMAL).ok()?;
+        cache.borrow_mut().insert(family.to_string(), f.clone());
+        Some(f)
     }
 
     /// Width and baseline (from the top of a `h`-tall box, text centered in it) of `s` drawn with `f`.
@@ -704,10 +759,20 @@ impl<'a> Painter<'a> {
 
     /// A horizontal strip of draggable chips. While one is dragged, the others close ranks around a slot at the
     /// spot where it would land, and `drag_target` records that index.
-    fn chip_strip(&mut self, x0: f32, y: f32, list: ListKind, items: &[(&'static str, &'static str, bool, Option<Section>)]) {
+    /// Chips are fitted into `room`: first by tightening them, then by leaving out their icons.
+    fn chip_strip(&mut self, x0: f32, y: f32, room: f32, list: ListKind, items: &[(&'static str, &'static str, Option<Section>)]) {
         const GAP: f32 = 6.0;
-        let widths: Vec<f32> =
-            items.iter().map(|(_, label, _, icon)| self.text_width(label, &self.fm.seg) + if icon.is_some() { 46.0 } else { 20.0 }).collect();
+        let text: Vec<f32> = items.iter().map(|(_, label, _)| self.text_width(label, &self.fm.seg)).collect();
+        let used = text.iter().sum::<f32>() + GAP * items.len().saturating_sub(1) as f32;
+        let n = items.len() as f32;
+        let (icon_pad, icons) = if used + 46.0 * n <= room {
+            (46.0, true)
+        } else if used + 36.0 * n <= room {
+            (36.0, true)
+        } else {
+            (16.0, false)
+        };
+        let widths: Vec<f32> = items.iter().zip(&text).map(|((_, _, icon), w)| w + if icon.is_none() { 20.0 } else { icon_pad }).collect();
         let drag = self.drag.filter(|d| d.list == list && d.from < items.len());
         let mut order: Vec<usize> = (0..items.len()).collect();
         if let Some(d) = drag {
@@ -728,7 +793,7 @@ impl<'a> Painter<'a> {
         let mut x = x0;
         for &i in &order {
             let r = rect(x, y, x + widths[i], y + CHIP_H);
-            let (_, label, active, icon) = items[i];
+            let (_, label, icon) = items[i];
             if drag.map(|d| d.from) == Some(i) {
                 // Empty slot where the dragged chip will land.
                 let mut c = self.t.text_secondary;
@@ -738,7 +803,7 @@ impl<'a> Painter<'a> {
                 self.hit(r, Action::Chip(list, i));
                 let fill = if self.hovered(self.map(r)) && drag.is_none() { self.t.hover_fill } else { self.t.track };
                 self.fill(r, 6.0, fill);
-                self.chip_content(r, label, icon, if active { self.t.text } else { self.t.text_secondary });
+                self.chip_content(r, label, icon.filter(|_| icons), self.t.text);
             }
             x += widths[i] + GAP;
         }
@@ -747,7 +812,7 @@ impl<'a> Painter<'a> {
             let left = (d.x - d.grab).clamp(x0, (end - widths[d.from]).max(x0));
             let r = rect(left, y - 2.0, left + widths[d.from], y + CHIP_H + 2.0);
             self.fill(r, 6.0, self.t.accent);
-            self.chip_content(r, items[d.from].1, items[d.from].3, self.t.on_accent);
+            self.chip_content(r, items[d.from].1, items[d.from].2.filter(|_| icons), self.t.on_accent);
         }
     }
 
@@ -877,7 +942,7 @@ fn open_with_shell(target: &str) {
     let _ = std::process::Command::new(std::path::PathBuf::from(windows).join("explorer.exe")).arg(target).spawn();
 }
 
-fn header(p: &mut Painter, page: Page) {
+fn header(p: &mut Painter, page: Page, title: &str, subtitle: &str) {
     let fm = p.fm;
     match page {
         Page::Dashboard => {
@@ -886,7 +951,10 @@ fn header(p: &mut Painter, page: Page) {
         }
         Page::Settings => {
             p.icon_button(PAD + 2.0, PAD + 4.0, "\u{E72B}", Action::Back);
-            p.text("Settings", &fm.title, rect(PAD + 44.0, PAD, p.width - PAD, PAD + HEADER_H), p.t.text);
+            p.text("Settings", &fm.title, rect(PAD + 44.0, PAD, CONTENT_X, PAD + HEADER_H), p.t.text);
+            p.text(title, &fm.title, rect(CONTENT_X + 2.0, PAD, p.width - PAD, PAD + HEADER_H), p.t.text);
+            let left = CONTENT_X + p.text_width(title, &fm.title) + 16.0;
+            p.text(subtitle, &fm.subtitle, rect(left, PAD + 2.0, p.width - PAD - 2.0, PAD + HEADER_H + 2.0), p.t.text_secondary);
         }
     }
 }
@@ -908,9 +976,10 @@ fn dashboard_body(p: &mut Painter, cards: &[Card]) -> f32 {
         let (x0, x1) = (PAD + CARD_PAD, p.width - PAD - CARD_PAD);
         let ty = y + 10.0;
         p.icon(c.section, rect(x0, ty + 4.0, x0 + 16.0, ty + 20.0), p.t.text);
-        p.text(&c.title, &fm.card_title, rect(x0 + 24.0, ty, x0 + 90.0, ty + CARD_TITLE_H), p.t.text);
+        let title_w = p.text_width(&c.title, &fm.card_title);
+        p.text(&c.title, &fm.card_title, rect(x0 + 24.0, ty, x0 + 26.0 + title_w, ty + CARD_TITLE_H), p.t.text);
         if !c.subtitle.is_empty() {
-            p.text(&c.subtitle, &fm.subtitle, rect(x0 + 62.0, ty, x1, ty + CARD_TITLE_H), p.t.text_secondary);
+            p.text(&c.subtitle, &fm.subtitle, rect(x0 + 36.0 + title_w, ty, x1, ty + CARD_TITLE_H), p.t.text_secondary);
         }
         let mut ry = ty + CARD_TITLE_H + 2.0;
         // Right edges of the current, min and max columns.
@@ -979,669 +1048,6 @@ fn dashboard_body(p: &mut Painter, cards: &[Card]) -> f32 {
     y - CARD_GAP + PAD
 }
 
-/// A card of per-metric toggles for one hardware section. Returns the card height.
-fn metrics_card(p: &mut Painter, x: f32, y: f32, w: f32, title: &str, subtitle: &str, section: Section, cfg: &Config) -> f32 {
-    metrics_card_with(p, x, y, w, title, subtitle, section, cfg, 0).0
-}
-
-/// [`metrics_card`] with room for `extra_rows` more settings rows under the toggles. Returns the card height and
-/// the y where those extra rows start. `subtitle` is a line under the title naming the hardware ("AMD Ryzen 7 ...").
-fn metrics_card_with(p: &mut Painter, x: f32, y: f32, w: f32, title: &str, subtitle: &str, section: Section, cfg: &Config, extra_rows: usize) -> (f32, f32) {
-    let fm = p.fm;
-    let rh = p.rh();
-    let defs: Vec<_> = METRICS.iter().filter(|m| m.section == section).collect();
-    let sub_h = if subtitle.is_empty() { 0.0 } else { 20.0 };
-    let h = 10.0 + CARD_TITLE_H + 2.0 + sub_h + (defs.len() + extra_rows) as f32 * rh + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let pin_x = x1 - 40.0;
-    let fly_x = pin_x - 24.0 - 40.0;
-    let ty = y + 10.0;
-    p.icon(section, rect(x0, ty + 4.0, x0 + 16.0, ty + 20.0), p.t.text);
-    p.text(title, &fm.card_title, rect(x0 + 24.0, ty, x0 + 110.0, ty + CARD_TITLE_H), p.t.text);
-    p.text("Flyout", &fm.small, rect(fly_x - 14.0, ty, fly_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    p.text("Taskbar", &fm.small, rect(pin_x - 14.0, ty, pin_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    if sub_h > 0.0 {
-        p.text(subtitle, &fm.row_label, rect(x0, ty + CARD_TITLE_H - 2.0, x1, ty + CARD_TITLE_H + 18.0), p.t.text_secondary);
-    }
-    let mut ry = ty + CARD_TITLE_H + 2.0 + sub_h;
-    for d in defs {
-        p.text(d.name, &fm.label, rect(x0, ry, x0 + 120.0, ry + rh), p.t.text);
-        let toggle_y = ry + (rh - 20.0) / 2.0;
-        p.toggle(fly_x, toggle_y, cfg.flyout.iter().any(|i| i == d.id), Action::Toggle(d.id, Target::Flyout));
-        p.toggle(pin_x, toggle_y, cfg.pinned.iter().any(|i| i == d.id), Action::Toggle(d.id, Target::Pinned));
-        ry += rh;
-    }
-    (h, ry)
-}
-
-/// Network speeds: which to show, and whether they read in bytes or bits per second.
-fn network_card(p: &mut Painter, x: f32, y: f32, w: f32, subtitle: &str, cfg: &Config) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let (h, mut ry) = metrics_card_with(p, x, y, w, "Network", subtitle, Section::Net, cfg, 2);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    p.text("Speed unit", &fm.label, rect(x0, ry, x0 + 100.0, ry + rh), p.t.text);
-    let u = cfg.net_unit.as_str();
-    p.segmented(x1, ry + (rh - 28.0) / 2.0, 54.0, &[("MB/s", u == "bytes", Action::NetUnit("bytes")), ("Mbps", u == "bits", Action::NetUnit("bits"))]);
-    ry += rh;
-
-    p.text("Taskbar layout", &fm.label, rect(x0, ry, x0 + 110.0, ry + rh), p.t.text);
-    let lay = cfg.net_layout.as_str();
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        64.0,
-        &[("Combined", lay == "combined", Action::NetLayout("combined")), ("Split", lay == "split", Action::NetLayout("split"))],
-    );
-    h
-}
-
-/// Which network adapters make up the speeds. Only offered when there are several.
-fn adapters_card(p: &mut Painter, x: f32, y: f32, w: f32, view: &View) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let h = 10.0 + CARD_TITLE_H + 2.0 + view.adapters.len() as f32 * rh + 30.0 + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let pin_x = x1 - 40.0;
-    let ty = y + 10.0;
-    p.icon(Section::Net, rect(x0, ty + 4.0, x0 + 16.0, ty + 20.0), p.t.text);
-    p.text("Network adapters", &fm.card_title, rect(x0 + 24.0, ty, x0 + 150.0, ty + CARD_TITLE_H), p.t.text);
-    p.text("Counted", &fm.small, rect(pin_x - 14.0, ty, pin_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    let mut ry = ty + CARD_TITLE_H + 2.0;
-    for (i, a) in view.adapters.iter().enumerate() {
-        let (label, tone) = if a.connected { (a.name.clone(), p.t.text) } else { (format!("{} (not connected)", a.name), p.t.text_secondary) };
-        p.text(&label, &fm.row_label, rect(x0, ry, pin_x - 10.0, ry + rh), tone);
-        p.toggle(pin_x, ry + (rh - 20.0) / 2.0, a.included, Action::NetAdapter(i));
-        ry += rh;
-    }
-    p.text("The speeds are the total of the adapters that are on.", &fm.note, rect(x0, ry + 2.0, x1, ry + 30.0), p.t.text_secondary);
-    h
-}
-
-/// General options: units, update speed, autostart. Returns the card height.
-fn general_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config, view: &View) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let rows = 3.0 * rh + if view.autostart_msg.is_some() { 30.0 } else { 0.0 };
-    let h = 10.0 + CARD_TITLE_H + 2.0 + rows + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let ty = y + 10.0;
-    p.text("General", &fm.card_title, rect(x0, ty, x0 + 120.0, ty + CARD_TITLE_H), p.t.text);
-    let mut ry = ty + CARD_TITLE_H + 2.0;
-
-    p.text("Temperature unit", &fm.label, rect(x0, ry, x0 + 110.0, ry + rh), p.t.text);
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        44.0,
-        &[("\u{00B0}C", !cfg.fahrenheit, Action::Fahrenheit(false)), ("\u{00B0}F", cfg.fahrenheit, Action::Fahrenheit(true))],
-    );
-    ry += rh;
-
-    p.text("Update speed", &fm.label, rect(x0, ry, x0 + 80.0, ry + rh), p.t.text);
-    let cur = cfg.interval_ms;
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        38.0,
-        &[
-            ("0.5s", cur == 500, Action::Interval(500)),
-            ("1s", cur == 1000, Action::Interval(1000)),
-            ("2s", cur == 2000, Action::Interval(2000)),
-            ("5s", cur == 5000, Action::Interval(5000)),
-        ],
-    );
-    ry += rh;
-
-    p.text("Start with Windows", &fm.label, rect(x0, ry, x0 + 150.0, ry + rh), p.t.text);
-    p.toggle(x1 - 40.0, ry + (rh - 20.0) / 2.0, view.autostart, Action::Autostart(!view.autostart));
-    ry += rh;
-    if let Some(m) = &view.autostart_msg {
-        p.text(m, &fm.note, rect(x0, ry, x1, ry + 30.0), p.t.text_secondary);
-    }
-    h
-}
-
-/// How things look: taskbar text size, spacing between values, flyout transparency. Returns the card height.
-fn customization_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let h = 10.0 + CARD_TITLE_H + 2.0 + 4.0 * rh + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let ty = y + 10.0;
-    p.text("Customization", &fm.card_title, rect(x0, ty, x0 + 160.0, ty + CARD_TITLE_H), p.t.text);
-    let mut ry = ty + CARD_TITLE_H + 2.0;
-
-    // What identifies each row on the taskbar.
-    p.text("Labels", &fm.label, rect(x0, ry, x0 + 50.0, ry + rh), p.t.text);
-    let style = cfg.label_style.as_str();
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        76.0,
-        &[
-            ("Icon", style == "icon", Action::Labels("icon")),
-            ("Label", style == "text", Action::Labels("text")),
-            ("Icon + label", style == "both", Action::Labels("both")),
-        ],
-    );
-    ry += rh;
-
-    p.text("Label badge", &fm.label, rect(x0, ry, x0 + 120.0, ry + rh), p.t.text);
-    p.toggle(x1 - 40.0, ry + (rh - 20.0) / 2.0, cfg.label_badge, Action::Badge(!cfg.label_badge));
-    ry += rh;
-
-    p.text("CPU and GPU progress bars", &fm.label, rect(x0, ry, x1 - 50.0, ry + rh), p.t.text);
-    p.toggle(x1 - 40.0, ry + (rh - 20.0) / 2.0, cfg.cpu_gpu_bars, Action::CpuGpuBars(!cfg.cpu_gpu_bars));
-    ry += rh;
-
-    // Lower tint opacity = more see-through. Buckets so a hand-edited value still highlights the nearest one.
-    p.text("Transparency", &fm.label, rect(x0, ry, x0 + 80.0, ry + rh), p.t.text);
-    let bucket = if cfg.tint <= 120 { 0 } else if cfg.tint <= 180 { 1 } else { 2 };
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        54.0,
-        &[("Clear", bucket == 0, Action::Tint(96)), ("Normal", bucket == 1, Action::Tint(150)), ("Frosted", bucket == 2, Action::Tint(205))],
-    );
-    h
-}
-
-/// A graphics card's name without the maker and trademark marks, so the model fits beside the two toggles.
-fn short_gpu_name(name: &str) -> String {
-    let clean = name.replace("(R)", "").replace("(TM)", "");
-    let short = ["NVIDIA ", "AMD ", "Intel "].iter().find_map(|maker| clean.strip_prefix(maker)).unwrap_or(&clean);
-    short.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Which graphics cards appear in the flyout and on the taskbar. Only offered when there are several.
-fn gpus_card(p: &mut Painter, x: f32, y: f32, w: f32, view: &View) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let h = 10.0 + CARD_TITLE_H + 2.0 + view.gpus.len() as f32 * rh + 30.0 + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let pin_x = x1 - 40.0;
-    let fly_x = pin_x - 24.0 - 40.0;
-    let ty = y + 10.0;
-    p.icon(Section::Gpu, rect(x0, ty + 4.0, x0 + 16.0, ty + 20.0), p.t.text);
-    p.text("Graphics cards", &p.fm.card_title, rect(x0 + 24.0, ty, x0 + 130.0, ty + CARD_TITLE_H), p.t.text);
-    p.text("Flyout", &fm.small, rect(fly_x - 14.0, ty, fly_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    p.text("Taskbar", &fm.small, rect(pin_x - 14.0, ty, pin_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    let mut ry = ty + CARD_TITLE_H + 2.0;
-    for (i, g) in view.gpus.iter().enumerate() {
-        p.text(&short_gpu_name(&g.name), &fm.row_label, rect(x0, ry, fly_x - 10.0, ry + rh), p.t.text);
-        let toggle_y = ry + (rh - 20.0) / 2.0;
-        p.toggle(fly_x, toggle_y, !g.hidden_in_flyout, Action::GpuToggle(i, Target::Flyout));
-        p.toggle(pin_x, toggle_y, g.on_taskbar, Action::GpuToggle(i, Target::Pinned));
-        ry += rh;
-    }
-    p.text("With several cards on the taskbar they are labelled GPU1, GPU2 and so on.", &fm.note, rect(x0, ry + 2.0, x1, ry + 30.0), p.t.text_secondary);
-    h
-}
-
-/// Connected local disks: which to show in the flyout and on the taskbar, and how to show their space.
-fn disks_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config, view: &View) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let rows = view.disks.len().max(1) as f32 + 2.0; // a row per disk (or a hint) plus the "Layout" and "Show" rows
-    let h = 10.0 + CARD_TITLE_H + 2.0 + rows * rh + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let pin_x = x1 - 40.0;
-    let fly_x = pin_x - 24.0 - 40.0;
-    let ty = y + 10.0;
-    p.icon(Section::Disk, rect(x0, ty + 4.0, x0 + 16.0, ty + 20.0), p.t.text);
-    p.text("Disks", &fm.card_title, rect(x0 + 24.0, ty, x0 + 110.0, ty + CARD_TITLE_H), p.t.text);
-    p.text("Flyout", &fm.small, rect(fly_x - 14.0, ty, fly_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    p.text("Taskbar", &fm.small, rect(pin_x - 14.0, ty, pin_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    let mut ry = ty + CARD_TITLE_H + 2.0;
-    if view.disks.is_empty() {
-        p.text("No local disks found", &fm.label, rect(x0, ry, x1, ry + rh), p.t.text_secondary);
-        ry += rh;
-    }
-    for (i, d) in view.disks.iter().enumerate() {
-        p.text(&metrics::disk_name(d), &fm.row_label, rect(x0, ry, fly_x - 10.0, ry + rh), p.t.text);
-        let toggle_y = ry + (rh - 20.0) / 2.0;
-        p.toggle(fly_x, toggle_y, !cfg.disks_hidden.contains(&d.root), Action::DiskToggle(i, Target::Flyout));
-        p.toggle(pin_x, toggle_y, cfg.disks_pinned.contains(&d.root), Action::DiskToggle(i, Target::Pinned));
-        ry += rh;
-    }
-    p.text("Layout", &fm.label, rect(x0, ry, x0 + 60.0, ry + rh), p.t.text);
-    let lay = cfg.disk_layout.as_str();
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        64.0,
-        &[("Combined", lay == "combined", Action::DiskLayout("combined")), ("Split", lay == "split", Action::DiskLayout("split"))],
-    );
-    ry += rh;
-
-    p.text("Show", &fm.label, rect(x0, ry, x0 + 40.0, ry + rh), p.t.text);
-    let st = cfg.disk_style.as_str();
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        64.0,
-        &[
-            ("Used/total", st == "used_total", Action::DiskStyle("used_total")),
-            ("% used", st == "percent", Action::DiskStyle("percent")),
-            ("Free", st == "free", Action::DiskStyle("free")),
-        ],
-    );
-    h
-}
-
-/// What reading `claude /usage` has found, and how often to read it.
-fn claude_usage_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config, view: &View) -> f32 {
-    use crate::sensors::claude::Cli;
-    let fm = p.fm;
-    let rh = p.rh();
-    let c = &view.claude;
-    let age = c.polled.map(|t| (crate::sensors::claude::now_secs() - t).max(0));
-    let (tone, status, desc): (D2D1_COLOR_F, &str, String) = match c.cli {
-        Cli::Idle => (p.t.text_secondary, "Not reading yet", "Turn on a Claude reading to start. Usage is read with Claude Code's /usage command.".into()),
-        Cli::Checking => (p.t.warn, "Reading usage", "Asking Claude Code for your usage.".into()),
-        Cli::Missing => (
-            p.t.warn,
-            "Claude Code not found",
-            "Usage is read with Claude Code's /usage command. Install Claude Code and sign in with your Claude plan.".into(),
-        ),
-        Cli::NoLimits => (
-            p.t.warn,
-            "No usage limits",
-            "Claude Code is signed out or uses an API key. Run claude in a terminal and /login with your Claude plan.".into(),
-        ),
-        // /usage couldn't be read (Claude Code missing, or its output changed): numbers from the terminal connection, if
-        // there are any, take over.
-        Cli::Failed if c.five_hour_pct.is_some() || c.weekly_pct.is_some() => (
-            p.t.warn,
-            "Using terminal data",
-            "Claude Code's /usage couldn't be read, so these numbers come from the terminal connection and update only during terminal sessions.".into(),
-        ),
-        Cli::Failed => (p.t.bad, "Couldn't read usage", "Claude Code's /usage didn't answer in a way TaskbarHWM understands. Connecting the terminal details below gives a backup.".into()),
-        Cli::Ok => (
-            p.t.ok,
-            "Live",
-            format!(
-                "{} Read from Claude Code's /usage, so chat, the desktop app and the terminal all count.",
-                match age {
-                    Some(a) if a >= 60 => format!("Updated {} ago.", metrics::countdown(a)),
-                    _ => "Updated just now.".to_string(),
-                }
-            ),
-        ),
-    };
-    let extra = 3.0 * p.row_extra;
-    let h = 10.0 + CARD_TITLE_H + 2.0 + 26.0 + 56.0 + 6.0 + rh + 10.0 + extra;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let ty = y + 10.0;
-    p.text("Usage", &fm.card_title, rect(x0, ty, x1, ty + CARD_TITLE_H), p.t.text);
-    let sy = ty + CARD_TITLE_H + 2.0;
-    p.circle(x0 + 5.0, sy + 12.0, 4.5, tone);
-    p.text(status, &fm.status, rect(x0 + 16.0, sy, x1, sy + 24.0), p.t.text);
-    let dy = sy + 28.0;
-    p.text(&desc, &fm.note, rect(x0, dy, x1, dy + 56.0 + extra), p.t.text_secondary);
-    let ry = dy + 56.0 + 6.0 + extra;
-    p.text("Refresh", &fm.label, rect(x0, ry, x0 + 60.0, ry + rh), p.t.text);
-    let m = cfg.claude_poll_minutes;
-    p.segmented(
-        x1,
-        ry + (rh - 28.0) / 2.0,
-        40.0,
-        &[("1m", m == 1, Action::ClaudePoll(1)), ("2m", m == 2, Action::ClaudePoll(2)), ("5m", m == 5, Action::ClaudePoll(5)), ("10m", m == 10, Action::ClaudePoll(10))],
-    );
-    h
-}
-
-/// The optional status line connection, which adds context use and session cost for terminal sessions.
-fn claude_terminal_card(p: &mut Painter, x: f32, y: f32, w: f32, view: &View) -> f32 {
-    let fm = p.fm;
-    let c = &view.claude;
-    let age = c.updated.map(|u| (crate::sensors::claude::now_secs() - u).max(0));
-    let (tone, status, desc, button): (D2D1_COLOR_F, &str, String, Option<(&str, Action)>) = match (c.link, c.has_data()) {
-        (Link::NoClaudeCode, _) => (
-            p.t.text_secondary,
-            "Claude Code not found",
-            "Adds context and cost for terminal sessions, and a backup source for usage.".into(),
-            None,
-        ),
-        (Link::OtherStatusLine, _) => (
-            p.t.warn,
-            "Another status line is in use",
-            "TaskbarHWM leaves it alone. Remove it from Claude Code's settings.json to add context and cost here.".into(),
-            None,
-        ),
-        (Link::NotConnected, _) => (
-            p.t.text_secondary,
-            "Not connected",
-            "Adds context and cost for terminal sessions, and keeps usage working if Claude changes /usage. Nothing is sent anywhere.".into(),
-            Some(("Connect Claude Code", Action::ClaudeConnect)),
-        ),
-        (Link::Connected, false) => (
-            p.t.warn,
-            "Connected, waiting for a session",
-            "Context and cost appear after a reply in a Claude Code terminal session.".into(),
-            Some(("Disconnect", Action::ClaudeDisconnect)),
-        ),
-        (Link::Connected, true) => (
-            p.t.ok,
-            "Connected",
-            match age {
-                Some(a) if a >= 60 => format!("Last update {} ago, from a Claude Code terminal session.", metrics::countdown(a)),
-                _ => "Last update just now, from a Claude Code terminal session.".to_string(),
-            },
-            Some(("Disconnect", Action::ClaudeDisconnect)),
-        ),
-    };
-    let desc = view.claude_msg.clone().unwrap_or(desc);
-    let extra = 2.0 * p.row_extra;
-    let h = 10.0 + CARD_TITLE_H + 2.0 + 26.0 + 46.0 + if button.is_some() { 38.0 } else { 0.0 } + 10.0 + extra;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let ty = y + 10.0;
-    p.text("Terminal details", &fm.card_title, rect(x0, ty, x1, ty + CARD_TITLE_H), p.t.text);
-    let sy = ty + CARD_TITLE_H + 2.0;
-    p.circle(x0 + 5.0, sy + 12.0, 4.5, tone);
-    p.text(status, &fm.status, rect(x0 + 16.0, sy, x1, sy + 24.0), p.t.text);
-    let dy = sy + 28.0;
-    p.text(&desc, &fm.note, rect(x0, dy, x1, dy + 46.0), p.t.text_secondary);
-    if let Some((label, action)) = button {
-        p.button(x1, dy + 46.0 + 6.0 + extra, if label == "Disconnect" { 110.0 } else { 160.0 }, label, action);
-    }
-    h
-}
-
-/// Which displays' taskbars show the widget.
-fn displays_card(p: &mut Painter, x: f32, y: f32, w: f32, view: &View) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let h = 10.0 + CARD_TITLE_H + 2.0 + (1 + view.displays.len()) as f32 * rh + 30.0 + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let tog_x = x1 - 40.0;
-    let ty = y + 10.0;
-    p.text("Displays", &fm.card_title, rect(x0, ty, x0 + 160.0, ty + CARD_TITLE_H), p.t.text);
-    p.text("Widget", &fm.small, rect(tog_x - 14.0, ty, tog_x + 54.0, ty + CARD_TITLE_H), p.t.text_secondary);
-    let mut ry = ty + CARD_TITLE_H + 2.0;
-
-    p.text("All displays", &fm.label, rect(x0, ry, tog_x - 10.0, ry + rh), p.t.text);
-    p.toggle(tog_x, ry + (rh - 20.0) / 2.0, view.all_displays, Action::DisplayAll(!view.all_displays));
-    ry += rh;
-    // The widget always shows on at least one display: the last one left on is locked.
-    let last_one = view.displays.iter().filter(|d| d.on).count() <= 1;
-    for (i, d) in view.displays.iter().enumerate() {
-        p.text(&d.label, &fm.row_label, rect(x0, ry, tog_x - 10.0, ry + rh), p.t.text);
-        if d.on && last_one {
-            p.toggle_locked(tog_x, ry + (rh - 20.0) / 2.0);
-        } else {
-            p.toggle(tog_x, ry + (rh - 20.0) / 2.0, d.on, Action::DisplayToggle(i));
-        }
-        ry += rh;
-    }
-    let note = if view.displays.len() >= 2 && last_one {
-        "At least one display must stay on."
-    } else if view.displays.len() >= 2 {
-        "Other displays need \u{201C}Show my taskbar on all displays\u{201D} on in Windows."
-    } else {
-        "Connect another display to show the widget on it too."
-    };
-    p.text(note, &fm.note, rect(x0, ry + 2.0, x1, ry + 30.0), p.t.text_secondary);
-    h
-}
-
-/// Version, and shortcuts to the settings file and the project page.
-fn about_card(p: &mut Painter, x: f32, y: f32, w: f32) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let h = 10.0 + CARD_TITLE_H + 2.0 + 3.0 * rh + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let ty = y + 10.0;
-    p.text("About", &fm.card_title, rect(x0, ty, x0 + 160.0, ty + CARD_TITLE_H), p.t.text);
-    let mut ry = ty + CARD_TITLE_H + 2.0;
-
-    p.text("Version", &fm.label, rect(x0, ry, x0 + 100.0, ry + rh), p.t.text);
-    p.text(env!("CARGO_PKG_VERSION"), &fm.value, rect(x1 - 100.0, ry, x1, ry + rh), p.t.text);
-    ry += rh;
-
-    p.text("Settings file", &fm.label, rect(x0, ry, x0 + 110.0, ry + rh), p.t.text);
-    p.button(x1, ry + (rh - 28.0) / 2.0, 76.0, "Open", Action::OpenFolder);
-    ry += rh;
-
-    p.text("Source code", &fm.label, rect(x0, ry, x0 + 110.0, ry + rh), p.t.text);
-    p.button(x1, ry + (rh - 28.0) / 2.0, 76.0, "GitHub", Action::OpenUrl);
-    h
-}
-
-/// The PawnIO driver card: an at-a-glance status label, what it's for, and Install when it's missing.
-fn pawn_card(p: &mut Painter, x: f32, y: f32, w: f32, view: &View) -> f32 {
-    let fm = p.fm;
-    let (tone, status): (D2D1_COLOR_F, String) = match (view.pawn, &view.setup) {
-        (None, _) => (p.t.ok, "Active".into()),
-        (Some(Unavailable::UnsupportedCpu), _) => (p.t.text_secondary, "Not supported on this CPU".into()),
-        (Some(Unavailable::AccessDenied), _) => (p.t.warn, "Needs administrator".into()),
-        (Some(_), SetupState::Working(t)) => (p.t.warn, t.to_string()),
-        (Some(_), SetupState::Done { reboot: true }) => (p.t.warn, "Restart needed".into()),
-        (Some(_), SetupState::Done { reboot: false }) => (p.t.warn, "Starting...".into()),
-        (Some(Unavailable::NotInstalled), _) => (p.t.bad, "Not installed".into()),
-        (Some(_), _) => (p.t.bad, "Unavailable".into()),
-    };
-    let msg = match &view.setup {
-        SetupState::Failed(m) => Some(m.clone()),
-        SetupState::Done { reboot: true } => Some("Restart Windows to finish setting up the driver.".to_string()),
-        _ => view.pawn_msg.clone(),
-    };
-    let desc = msg.unwrap_or_else(|| {
-        if view.pawn.is_none() {
-            "CPU temperature and power are available.".to_string()
-        } else {
-            "Needed for CPU temperature and power. Everything else works without it.".to_string()
-        }
-    });
-    let installable = view.pawn == Some(Unavailable::NotInstalled) && matches!(view.setup, SetupState::Idle | SetupState::Failed(_));
-    let h = 10.0 + CARD_TITLE_H + 26.0 + NOTE_H + 4.0 + if installable { 36.0 } else { 0.0 } + 10.0 + 3.0 * p.row_extra;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let ty = y + 10.0;
-    p.text("PawnIO driver", &fm.card_title, rect(x0, ty, x1, ty + CARD_TITLE_H), p.t.text);
-    let sy = ty + CARD_TITLE_H + 2.0;
-    p.circle(x0 + 5.0, sy + 12.0, 4.5, tone);
-    p.text(&status, &fm.status, rect(x0 + 16.0, sy, x1, sy + 24.0), p.t.text);
-    let dy = sy + 26.0;
-    p.text(&desc, &fm.note, rect(x0, dy, x1, dy + NOTE_H), p.t.text_secondary);
-    if installable {
-        let label = if matches!(view.setup, SetupState::Failed(_)) { "Retry" } else { "Install driver" };
-        p.button(x1, dy + NOTE_H + 4.0, 110.0, label, Action::InstallPawn);
-    }
-    h
-}
-
-/// Reorder the taskbar widget's rows and columns by dragging chips. Returns the card height.
-fn layout_card(p: &mut Painter, x: f32, y: f32, w: f32, cfg: &Config) -> f32 {
-    let fm = p.fm;
-    let rh = p.rh();
-    let crh = CHIP_ROW_H + p.row_extra;
-    let h = 10.0 + CARD_TITLE_H + 2.0 + 2.0 * crh + rh + 10.0;
-    p.card(x, y, w, h);
-    let (x0, x1) = (x + CARD_PAD, x + w - CARD_PAD);
-    let ty = y + 10.0;
-    p.text("Widget layout", &fm.card_title, rect(x0, ty, x0 + 160.0, ty + CARD_TITLE_H), p.t.text);
-    p.text("Drag to reorder", &fm.subtitle, rect(x1 - 160.0, ty, x1, ty + CARD_TITLE_H), p.t.text_secondary);
-
-    let chip_x = x0 + 66.0;
-    let row_y = ty + CARD_TITLE_H + 2.0;
-    p.text("Rows", &fm.label, rect(x0, row_y, x0 + 60.0, row_y + crh), p.t.text);
-    let rows: Vec<(&'static str, &'static str, bool, Option<Section>)> = cfg
-        .row_order
-        .iter()
-        .filter_map(|k| Section::from_key(k))
-        .map(|s| (s.key(), s.label(), metrics::section_pinned(cfg, s), Some(s)))
-        .collect();
-    p.chip_strip(chip_x, row_y + (crh - CHIP_H) / 2.0, ListKind::Rows, &rows);
-
-    let col_y = row_y + crh;
-    p.text("Columns", &fm.label, rect(x0, col_y, x0 + 60.0, col_y + crh), p.t.text);
-    let cols: Vec<(&'static str, &'static str, bool, Option<Section>)> =
-        metrics::visible_kinds(cfg).into_iter().map(|k| (k.key(), k.label(), true, None)).collect();
-    if cols.is_empty() {
-        p.text("Put a CPU, GPU or memory metric on the taskbar.", &fm.label, rect(chip_x, col_y, x1, col_y + crh), p.t.text_secondary);
-    } else {
-        p.chip_strip(chip_x, col_y + (crh - CHIP_H) / 2.0, ListKind::Cols, &cols);
-    }
-
-    // Size of the text and the space between values: both shape how this layout looks on the taskbar.
-    let sy = col_y + crh;
-    let mid = (x0 + x1) / 2.0;
-    p.text("Text size", &fm.label, rect(x0, sy, x0 + 100.0, sy + rh), p.t.text);
-    let font = cfg.font_size;
-    p.stepper(
-        mid - 16.0,
-        sy + (rh - 28.0) / 2.0,
-        &format!("{}", font as i32),
-        (font > 9.0).then_some(Action::FontStep(-1)),
-        (font < 15.0).then_some(Action::FontStep(1)),
-    );
-    p.text("Spacing", &fm.label, rect(mid + 16.0, sy, mid + 116.0, sy + rh), p.t.text);
-    let gap = cfg.gap;
-    p.stepper(
-        x1,
-        sy + (rh - 28.0) / 2.0,
-        &format!("{}", gap as i32),
-        (gap > 2.0).then_some(Action::GapStep(-1)),
-        (gap < 24.0).then_some(Action::GapStep(1)),
-    );
-    h
-}
-
-/// The cards of one settings page, in up to two columns (Appearance has one wide column). `extra[i]` is the extra height
-/// added to every row of column `i`. Returns the column heights, without the gap below the last card.
-fn page_columns(p: &mut Painter, cfg: &Config, view: &View, tab: Tab, extra: [f32; 2]) -> [f32; 2] {
-    let xs = [CONTENT_X, CONTENT_X + COL_W + PAD];
-    let wide = 2.0 * COL_W + PAD;
-    let mut h = [0.0f32; 2];
-    for i in 0..2 {
-        p.row_extra = extra[i];
-        let (x, y) = (xs[i], &mut h[i]);
-        match (tab, i) {
-            (Tab::General, 0) => {
-                *y += general_card(p, x, *y, COL_W, cfg, view) + CARD_GAP;
-                *y += about_card(p, x, *y, COL_W) + CARD_GAP;
-            }
-            (Tab::General, _) => *y += displays_card(p, x, *y, COL_W, view) + CARD_GAP,
-            (Tab::Appearance, 0) => {
-                *y += layout_card(p, x, *y, wide, cfg) + CARD_GAP;
-                *y += customization_card(p, x, *y, wide, cfg) + CARD_GAP;
-            }
-            (Tab::Cpu, 0) => *y += metrics_card(p, x, *y, COL_W, "CPU", &view.cpu_name, Section::Cpu, cfg) + CARD_GAP,
-            (Tab::Cpu, _) => *y += pawn_card(p, x, *y, COL_W, view) + CARD_GAP,
-            (Tab::Gpu, 0) => {
-                // One card: name it here. With several, the Graphics cards card beside this one lists them.
-                let name = if view.gpus.len() == 1 { view.gpus[0].name.as_str() } else { "" };
-                *y += metrics_card(p, x, *y, COL_W, "GPU", name, Section::Gpu, cfg) + CARD_GAP;
-            }
-            (Tab::Gpu, _) => {
-                if view.gpus.len() >= 2 {
-                    *y += gpus_card(p, x, *y, COL_W, view) + CARD_GAP;
-                }
-            }
-            (Tab::Memory, 0) => {
-                let total = view.ram_total.map(|b| format!("{:.1} GB total", b as f64 / (1024.0 * 1024.0 * 1024.0))).unwrap_or_default();
-                *y += metrics_card(p, x, *y, COL_W, "Memory", &total, Section::Ram, cfg) + CARD_GAP;
-            }
-            (Tab::Disks, 0) => *y += disks_card(p, x, *y, COL_W, cfg, view) + CARD_GAP,
-            (Tab::Network, 0) => {
-                let up: Vec<&str> = view.adapters.iter().filter(|a| a.connected).map(|a| a.name.as_str()).collect();
-                let name = if view.adapters.is_empty() { String::new() } else if up.is_empty() { "Not connected".to_string() } else { up.join(", ") };
-                *y += network_card(p, x, *y, COL_W, &name, cfg) + CARD_GAP;
-            }
-            (Tab::Network, _) => {
-                if view.adapters.len() >= 2 {
-                    *y += adapters_card(p, x, *y, COL_W, view) + CARD_GAP;
-                }
-            }
-            (Tab::Claude, 0) => *y += metrics_card(p, x, *y, COL_W, "Claude", "", Section::Claude, cfg) + CARD_GAP,
-            (Tab::Claude, _) => {
-                *y += claude_usage_card(p, x, *y, COL_W, cfg, view) + CARD_GAP;
-                *y += claude_terminal_card(p, x, *y, COL_W, view) + CARD_GAP;
-            }
-            _ => {}
-        }
-    }
-    p.row_extra = 0.0;
-    for v in &mut h {
-        if *v > 0.0 {
-            *v -= CARD_GAP;
-        }
-    }
-    h
-}
-
-/// The navigation column: General and Appearance, then the metrics. Returns its height.
-fn nav(p: &mut Painter, tab: Tab) -> f32 {
-    let fm = p.fm;
-    let x = PAD;
-    let mut y = 0.0;
-    for t in [Tab::General, Tab::Appearance] {
-        p.nav_item(x, y, t, t == tab);
-        y += NAV_ITEM_H + 2.0;
-    }
-    y += 8.0;
-    p.text("Metrics", &fm.row_label, rect(x + 12.0, y, x + NAV_W, y + 22.0), p.t.text_secondary);
-    y += 24.0;
-    for t in Tab::METRICS {
-        p.nav_item(x, y, t, t == tab);
-        y += NAV_ITEM_H + 2.0;
-    }
-    y - 2.0
-}
-
-/// A painter that measures without drawing, with the same fonts and width as `p`.
-fn dry_painter<'a>(p: &Painter<'a>) -> Painter<'a> {
-    let mut m = Painter::new(None, p.t, p.fm, p.dw, None, None, 0.0, f32::MAX, p.width);
-    m.in_body = true;
-    m
-}
-
-/// The most a stretched row may grow, so a short column never ends up with oddly tall rows.
-const MAX_ROW_EXTRA: f32 = 12.0;
-
-/// The height every settings page has: the tallest page (or the navigation column), so the window never changes
-/// size when you move between pages.
-fn settings_target(p: &Painter, cfg: &Config, view: &View) -> f32 {
-    let mut m = dry_painter(p);
-    let mut target = nav(&mut m, Tab::General);
-    for tab in Tab::ALL {
-        let h = page_columns(&mut m, cfg, view, tab, [0.0; 2]);
-        target = target.max(h[0]).max(h[1]);
-    }
-    target
-}
-
-/// The settings window's body: the navigation column and the open page. Shorter pages stretch their rows a little
-/// so their columns end where the tallest page ends. Returns the content height (the same on every page).
-fn settings_body(p: &mut Painter, cfg: &Config, view: &View, tab: Tab) -> f32 {
-    let target = settings_target(p, cfg, view);
-    nav(p, tab);
-    // A column's height grows by one pixel per row for every pixel of extra, so two dry runs give its row count.
-    let measure = |p: &Painter, extra: f32| page_columns(&mut dry_painter(p), cfg, view, tab, [extra; 2]);
-    let (h0, h1) = (measure(p, 0.0), measure(p, 1.0));
-    let mut extra = [0.0; 2];
-    for i in 0..2 {
-        let rows = h1[i] - h0[i];
-        if rows >= 1.0 && h0[i] > 0.0 {
-            extra[i] = ((target - h0[i]) / rows).clamp(0.0, MAX_ROW_EXTRA);
-        }
-    }
-    page_columns(p, cfg, view, tab, extra);
-    target + PAD
-}
-
 /// Things the settings page needs besides the config.
 /// A graphics card as the settings page needs it.
 struct GpuInfo {
@@ -1678,6 +1084,9 @@ struct View {
     pawn: Option<Unavailable>,
     setup: SetupState,
     pawn_msg: Option<String>,
+    query: String,
+    caret: bool,
+    fonts: Rc<Vec<String>>,
 }
 
 impl Fly {
@@ -1720,6 +1129,9 @@ impl Fly {
             pawn: self.snap.pawn,
             setup: setup::state(),
             pawn_msg: self.pawn_msg.clone(),
+            query: self.query.clone(),
+            caret: self.caret,
+            fonts: self.fonts.clone(),
         };
         // Developer preview of the driver card's states for screenshots: HWM_FAKE_PAWN=active|missing|restart|failed.
         if let Ok(f) = std::env::var("HWM_FAKE_PAWN") {
@@ -1758,21 +1170,37 @@ impl Fly {
         }
     }
 
-    fn content_height(&self, cfg: &Config, cards: &[Card]) -> f32 {
+    /// (the height the window wants to be able to show, the height there is to scroll through), both below the header.
+    fn heights(&self, cfg: &Config, cards: &[Card], view: &View) -> (f32, f32) {
         let mut p = Painter::new(None, self.theme, &self.fmts, &self.dwrite, self.drag, None, 0.0, f32::MAX, page_width(self.page));
         p.in_body = true;
         match self.page {
-            Page::Dashboard => dashboard_body(&mut p, cards),
-            Page::Settings => settings_body(&mut p, cfg, &self.view(), self.tab),
+            Page::Dashboard => {
+                let h = dashboard_body(&mut p, cards);
+                (h, h)
+            }
+            Page::Settings => {
+                let fit = settings::target(&p, cfg, view) + PAD;
+                let shown = if self.picking { settings::font_list(&mut p, cfg, view) } else { settings::page(&mut p, cfg, view, self.tab) };
+                // Every page keeps the same height; only the list of fonts is longer than the window.
+                (fit, fit.max(shown + PAD))
+            }
         }
     }
 
     /// Re-measures the page, resizes the window to fit (scrolling when it can't), and redraws.
     fn render(&mut self) {
         let cfg = config::get();
+        if cfg.font != self.font {
+            if let Ok(fm) = make_fmts(&self.dwrite, &cfg.font) {
+                self.fmts = fm;
+                self.font = cfg.font.clone();
+            }
+        }
         let cards = metrics::flyout_cards(&cfg, &self.snap, &self.cpu_name, &ranges::current());
-        let content_h = self.content_height(&cfg, &cards);
-        let win_h = (BODY_TOP + content_h).min(self.max_h_dip);
+        let view = self.view();
+        let (fit, content_h) = self.heights(&cfg, &cards, &view);
+        let win_h = (BODY_TOP + fit).min(self.max_h_dip);
         let body_bottom = win_h;
         self.max_scroll = (BODY_TOP + content_h - win_h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
@@ -1785,19 +1213,30 @@ impl Fly {
             self.apply_pos();
         }
 
-        let (t, fm, mouse, scroll, page, max_scroll, tab) = (self.theme, &self.fmts, self.mouse, self.scroll, self.page, self.max_scroll, self.tab);
-        let (dw, drag) = (&self.dwrite, self.drag);
-        let view = self.view();
+        let (t, fm, mouse, scroll, page, max_scroll, tab, picking) = (self.theme, &self.fmts, self.mouse, self.scroll, self.page, self.max_scroll, self.tab, self.picking);
+        let (dw, drag, samples) = (&self.dwrite, self.drag, &self.samples);
+        let (title, subtitle) = if picking { ("Font", String::new()) } else { (tab.label(), settings::subtitle(&view, tab)) };
         let mut hits = Vec::new();
         let mut drag_target = None;
         let _ = self.surface.frame(|dc| {
             let mut p = Painter::new(Some(dc), t, fm, dw, drag, mouse, scroll, body_bottom, win_w);
-            header(&mut p, page);
+            p.samples = Some(samples);
+            header(&mut p, page, title, &subtitle);
+            if page == Page::Settings {
+                settings::nav(&mut p, tab, BODY_TOP); // stays put while the page beside it scrolls
+            }
             p.begin_body();
             match page {
-                Page::Dashboard => dashboard_body(&mut p, &cards),
-                Page::Settings => settings_body(&mut p, &cfg, &view, tab),
-            };
+                Page::Dashboard => {
+                    dashboard_body(&mut p, &cards);
+                }
+                Page::Settings if picking => {
+                    settings::font_list(&mut p, &cfg, &view);
+                }
+                Page::Settings => {
+                    settings::page(&mut p, &cfg, &view, tab);
+                }
+            }
             p.end_body();
             if max_scroll > 0.0 {
                 // Slim scroll indicator.
@@ -1814,6 +1253,18 @@ impl Fly {
         });
         self.hits = hits;
         self.drag_target = drag_target;
+    }
+
+    /// Shows the search box's cursor and starts its blink over, at the speed Windows is set to (which may be not at all).
+    fn show_caret(&mut self) {
+        self.caret = true;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
+            let blink = GetCaretBlinkTime();
+            if blink != 0 && blink != u32::MAX {
+                SetTimer(Some(self.hwnd), TIMER_CARET, blink, None);
+            }
+        }
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Action> {
@@ -1847,7 +1298,7 @@ impl Fly {
                 let mut cfg = config::get();
                 match d.list {
                     ListKind::Rows => {
-                        let visible = cfg.row_order.clone();
+                        let visible: Vec<String> = shown_rows(&cfg).iter().map(|s| s.key().to_string()).collect();
                         cfg.row_order = reorder_visible(&cfg.row_order, &visible, d.from, to);
                     }
                     ListKind::Cols => {
@@ -1947,12 +1398,33 @@ impl Fly {
                 self.scroll = 0.0;
             }
             Action::Back => {
-                self.page = Page::Dashboard;
+                // From the list of fonts, back to the page it was opened from.
+                if self.picking {
+                    self.picking = false;
+                } else {
+                    self.page = Page::Dashboard;
+                }
                 self.scroll = 0.0;
             }
             Action::Tab(t) => {
                 self.tab = t;
+                self.picking = false;
                 self.scroll = 0.0;
+            }
+            Action::PickFont => {
+                if self.fonts.is_empty() {
+                    self.fonts = Rc::new(fonts::installed(&self.dwrite));
+                }
+                self.picking = true;
+                self.query.clear();
+                self.scroll = 0.0;
+                self.show_caret();
+            }
+            Action::SetFont(i) => {
+                cfg.font = match i.checked_sub(1) {
+                    Some(n) => self.fonts.get(n).cloned().unwrap_or_default(),
+                    None => String::new(),
+                };
             }
             Action::OpenTab(t) => {
                 self.page = Page::Settings;
@@ -2039,7 +1511,7 @@ impl Fly {
                 super::backdrop::apply(self.hwnd, self.theme.dark, t);
             }
         }
-        if !matches!(a, Action::Chip(..) | Action::OpenSettings | Action::Back | Action::Tab(_) | Action::OpenTab(_) | Action::ClaudeConnect | Action::ClaudeDisconnect | Action::OpenFolder | Action::OpenUrl | Action::Autostart(_) | Action::InstallPawn | Action::ResetRanges(_)) {
+        if !matches!(a, Action::Chip(..) | Action::PickFont | Action::OpenSettings | Action::Back | Action::Tab(_) | Action::OpenTab(_) | Action::ClaudeConnect | Action::ClaudeDisconnect | Action::OpenFolder | Action::OpenUrl | Action::Autostart(_) | Action::InstallPawn | Action::ResetRanges(_)) {
             config::set(cfg);
             unsafe {
                 let _ = PostMessageW(Some(self.widget), WM_CONFIG, WPARAM(0), LPARAM(0));
@@ -2047,6 +1519,11 @@ impl Fly {
         }
         self.render();
     }
+}
+
+/// The taskbar widget's rows that are on the taskbar, in their order.
+fn shown_rows(cfg: &Config) -> Vec<Section> {
+    cfg.row_order.iter().filter_map(|k| Section::from_key(k)).filter(|&s| metrics::section_pinned(cfg, s)).collect()
 }
 
 /// Moves one of the `visible` entries from index `from` to index `to` (among the visible ones), leaving entries
@@ -2097,7 +1574,47 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-            close(false);
+            // Escape steps out of the list of fonts first.
+            let mut listed = false;
+            with_fly(|f| {
+                if f.picking {
+                    listed = true;
+                    f.apply(Action::Back);
+                }
+            });
+            if !listed {
+                close(false);
+            }
+            return LRESULT(0);
+        }
+        // Typing narrows the list of fonts.
+        WM_CHAR => {
+            with_fly(|f| {
+                if !f.picking {
+                    return;
+                }
+                match char::from_u32(wp.0 as u32) {
+                    Some('\u{8}') => {
+                        f.query.pop();
+                    }
+                    Some(c) if !c.is_control() && f.query.chars().count() < 40 => f.query.push(c),
+                    _ => return,
+                }
+                f.scroll = 0.0;
+                f.show_caret(); // stays solid while typing
+                f.render();
+            });
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_CARET => {
+            with_fly(|f| {
+                if f.picking {
+                    f.caret = !f.caret;
+                    f.render();
+                } else {
+                    let _ = KillTimer(Some(f.hwnd), TIMER_CARET);
+                }
+            });
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_ANIM => {
@@ -2183,16 +1700,4 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gpu_names_lose_the_maker_and_trademarks() {
-        assert_eq!(short_gpu_name("NVIDIA GeForce RTX 5070"), "GeForce RTX 5070");
-        assert_eq!(short_gpu_name("AMD Radeon(TM) Graphics"), "Radeon Graphics");
-        assert_eq!(short_gpu_name("Intel(R) UHD Graphics 770"), "UHD Graphics 770");
-    }
 }

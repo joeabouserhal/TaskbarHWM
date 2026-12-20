@@ -18,11 +18,18 @@ service. The app is under 1 MB on disk and typically uses 10 to 30 MB of memory.
 | Network | download and upload speed, as one row or split into two. Count all adapters as a total, or only the ones you pick; show MB/s or Mbps |
 | Claude | your Claude 5-hour and weekly usage and when each resets, read with Claude Code's `/usage` (see [Claude usage](#claude-usage)); optionally the latest terminal session's context use and cost |
 
-Everything is optional. Settings has a navigation column with **General**, **Appearance**, and a **Metrics** group
-with one page each for CPU, GPU, Memory, Disks, Network and Claude. On each metrics page you choose, for every
-reading, whether it appears on the taskbar, in the flyout, or both.
-The widget's rows and columns can be reordered by dragging, and text size, spacing, labels (icon, text or both),
-badges and flyout transparency are adjustable.
+Everything is optional. Settings has a navigation column:
+
+* **General**: start with Windows, update speed, temperature unit and which displays show the widget.
+* **Appearance**: the font, how see-through the flyout is, and progress bars.
+* **Widget**: text size, spacing, row labels (icon, text or both) and their badge, and the order of rows and columns
+  (drag to reorder).
+* **Readings**, one page each for CPU, GPU, Memory, Disks, Network and Claude: for every reading, whether it appears in
+  the flyout, on the taskbar, or both.
+* **About**: the version, your settings file and the source code.
+
+**Font** applies to both the widget and the flyout. It lists the installed fonts, each written in its own face; type to
+search. Symbol and icon fonts are left out, and the default is Windows' Segoe UI Variable.
 
 In the flyout, the CPU and GPU cards show each reading's **current, minimum and maximum**. Min and max are collected
 the whole time the app runs, whether or not the flyout is open, and each card's **Reset** button starts them over.
@@ -62,7 +69,7 @@ On first launch the Settings page opens once so you can see what can be changed.
 ### Without the installer
 
 Copy the `dist\app` folder anywhere and run `TaskbarHWM.exe`. If the PawnIO driver is not installed, the app
-shows a card in **Settings > PawnIO driver** with an **Install driver** button; everything except CPU temperature
+shows a card in **Settings > CPU** with an **Install driver** button; everything except CPU temperature
 and power works without it.
 
 ## What is installed, and where
@@ -110,7 +117,7 @@ model if your plan has one. It works wherever you use Claude: chat, the desktop 
 because the limits belong to your account.
 
 It needs **Claude Code installed and signed in with your Claude plan** (Pro, Max or Ultra); the desktop app alone isn't
-enough. Every minute or two (you choose, in **Settings > Claude > Usage > Refresh**) TaskbarHWM runs Claude Code's
+enough. Every minute or two (you choose, in **Settings > Claude > Usage limits > Check every**) TaskbarHWM runs Claude Code's
 built-in `/usage` command headlessly (`claude -p "/usage"`) and reads the result. That command makes no model request,
 so it **costs nothing against your limits and can't start a limit window**. TaskbarHWM never reads your login or token
 and doesn't contact Anthropic itself: the `claude` you installed does its own talking. It only polls while at least
@@ -176,7 +183,7 @@ powershell -File scripts\build-installer.ps1
 
 Builds the app, then compiles `installer\TaskbarHWM.iss`.
 
-Silent install for scripts: `TaskbarHWM-Setup-0.1.3.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
+Silent install for scripts: `TaskbarHWM-Setup-0.1.4.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
 (add `/TASKS="!autostart"` to skip autostart). `/DRYRUNPAWNIO` pretends PawnIO is missing and only downloads and
 verifies its installer, which is useful for testing.
 

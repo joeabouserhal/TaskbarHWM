@@ -28,19 +28,17 @@ use crate::sensors::{Sampler, Snapshot};
 
 const WM_SNAPSHOT: u32 = WM_APP + 1;
 use crate::shell::taskbar::WM_TASKBAR;
+use super::fonts;
 /// Posted by the flyout when the user changed a setting.
 pub const WM_CONFIG: u32 = WM_APP + 2;
 /// Posted by the right-click menu: open the flyout on its settings page.
 const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
 const TIMER_TICK: usize = 1;
-const FONT: windows::core::PCWSTR = w!("Segoe UI Variable Text");
 
 // Layout, in DIPs.
 const PAD_X: f32 = 10.0;
 const BADGE_PAD: f32 = 6.0; // horizontal padding inside a label badge
 const BADGE_RADIUS: f32 = 4.0;
-/// Cap height of Segoe UI Variable as a fraction of the font size; used to center capitals and digits optically.
-const CAP_HEIGHT: f32 = 0.70;
 const EDGE: f32 = 4.0; // margin from the taskbar's left edge
 const CORNER: f32 = 4.0;
 
@@ -147,8 +145,11 @@ struct App {
     snap: Snapshot,
     theme: Theme,
     fmt: IDWriteTextFormat,
-    /// Size `fmt` was created at; recreated when the setting changes.
+    /// Size and font `fmt` was created with; recreated when either setting changes.
     fmt_size: f32,
+    fmt_font: String,
+    /// Height of the font's capitals as a fraction of its size, for centering capitals and digits optically.
+    cap_ratio: f32,
     /// Semibold, slightly smaller: row labels must not read like the values.
     label_fmt: IDWriteTextFormat,
     /// Smaller still: the units ("GHz", "%", "GB") that follow a value.
@@ -189,10 +190,10 @@ fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, k: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k, a: a.a + (b.a - a.a) * k }
 }
 
-fn make_format(dwrite: &IDWriteFactory, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+fn make_format(dwrite: &IDWriteFactory, font: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
     unsafe {
         let f = dwrite.CreateTextFormat(
-            FONT,
+            &fonts::text_family(font),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
@@ -279,23 +280,25 @@ impl App {
                 return 0.0;
             }
             // The line box is centered in the row; move so the middle of the cap height lands on the row's middle.
-            lm[0].height / 2.0 - lm[0].baseline + size * CAP_HEIGHT / 2.0
+            lm[0].height / 2.0 - lm[0].baseline + size * self.cap_ratio / 2.0
         }
     }
 
-    /// Recreates the text formats if the font size setting changed.
+    /// Recreates the text formats if the font or its size changed.
     fn ensure_font(&mut self) {
-        if (self.cfg.font_size - self.fmt_size).abs() > 0.01 {
-            let dw = &self.gfx.dwrite;
+        if (self.cfg.font_size - self.fmt_size).abs() > 0.01 || self.cfg.font != self.fmt_font {
+            let (dw, font) = (&self.gfx.dwrite, self.cfg.font.as_str());
             if let (Ok(f), Ok(l), Ok(u)) = (
-                make_format(dw, self.cfg.font_size, DWRITE_FONT_WEIGHT_NORMAL),
-                make_format(dw, label_size(self.cfg.font_size), DWRITE_FONT_WEIGHT_SEMI_BOLD),
-                make_format(dw, unit_size(self.cfg.font_size), DWRITE_FONT_WEIGHT_NORMAL),
+                make_format(dw, font, self.cfg.font_size, DWRITE_FONT_WEIGHT_NORMAL),
+                make_format(dw, font, label_size(self.cfg.font_size), DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                make_format(dw, font, unit_size(self.cfg.font_size), DWRITE_FONT_WEIGHT_NORMAL),
             ) {
                 self.fmt = f;
                 self.label_fmt = l;
                 self.unit_fmt = u;
                 self.fmt_size = self.cfg.font_size;
+                self.fmt_font = self.cfg.font.clone();
+                self.cap_ratio = fonts::cap_ratio(&self.gfx.dwrite, &self.cfg.font);
             }
         }
     }
@@ -1114,9 +1117,11 @@ pub fn run(cfg: Config) -> Result<()> {
 
         let gfx = Gfx::new()?;
         let fsize = cfg.font_size;
-        let fmt = make_format(&gfx.dwrite, fsize, DWRITE_FONT_WEIGHT_NORMAL)?;
-        let label_fmt = make_format(&gfx.dwrite, label_size(fsize), DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-        let unit_fmt = make_format(&gfx.dwrite, unit_size(fsize), DWRITE_FONT_WEIGHT_NORMAL)?;
+        let font = cfg.font.clone();
+        let cap_ratio = fonts::cap_ratio(&gfx.dwrite, &font);
+        let fmt = make_format(&gfx.dwrite, &font, fsize, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let label_fmt = make_format(&gfx.dwrite, &font, label_size(fsize), DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let unit_fmt = make_format(&gfx.dwrite, &font, unit_size(fsize), DWRITE_FONT_WEIGHT_NORMAL)?;
 
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let mut app = App {
@@ -1129,6 +1134,8 @@ pub fn run(cfg: Config) -> Result<()> {
             theme: Theme::current(),
             fmt,
             fmt_size: fsize,
+            cap_ratio,
+            fmt_font: font,
             label_fmt,
             unit_fmt,
             unit_dy: 0.0,

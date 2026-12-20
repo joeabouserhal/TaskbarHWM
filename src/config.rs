@@ -10,6 +10,8 @@ pub struct Config {
     pub fahrenheit: bool,
     /// Flyout tint opacity (0..=255). Lower is more see-through.
     pub tint: u32,
+    /// Font family for the widget and the flyout. Empty means the Windows system font.
+    pub font: String,
     /// Taskbar widget text size in DIPs (9..=15).
     pub font_size: f32,
     /// Space between the widget's value columns in DIPs (2..=24). Label and block gaps scale with it.
@@ -65,6 +67,7 @@ impl Default for Config {
             interval_ms: 1000,
             fahrenheit: false,
             tint: 150,
+            font: String::new(),
             font_size: 12.0,
             gap: 8.0,
             label_style: "both".to_string(),
@@ -148,6 +151,10 @@ impl Config {
         }
         self.interval_ms = clamp_interval(self.interval_ms);
         self.tint = self.tint.min(255);
+        self.font = self.font.trim().to_string();
+        if self.font.chars().count() > 100 {
+            self.font.clear();
+        }
         self.font_size = if self.font_size.is_finite() { self.font_size.round().clamp(9.0, 15.0) } else { 12.0 };
         self.gap = if self.gap.is_finite() { self.gap.round().clamp(2.0, 24.0) } else { 8.0 };
         fix_order(&mut self.row_order, crate::metrics::ROW_KEYS);
