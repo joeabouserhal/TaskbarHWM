@@ -1,13 +1,99 @@
-# TaskbarHWM
+<p align="center">
+  <img src="docs/images/icon.png" width="112" alt="TaskbarHWM icon">
+</p>
 
-A small hardware monitor that lives at the left edge of the Windows 11 taskbar. It shows live CPU, GPU,
-memory, disk and network readings in a compact widget; click it for a flyout with details, and open
-**Settings** (from the flyout's gear, or by right-clicking the widget) to choose what is shown.
+<h1 align="center">TaskbarHWM</h1>
 
-Written in Rust with plain Win32, Direct2D and DirectComposition: no GUI framework, no .NET, no background
-service. The app is under 1 MB on disk and typically uses 10 to 30 MB of memory.
+<p align="center">
+  See how hard your PC is working, right on the Windows 11 taskbar.
+</p>
 
-## What it shows
+<p align="center">
+  <a href="https://github.com/joeabouserhal/TaskbarHWM/releases/latest"><b>Download the latest version</b></a>
+</p>
+
+<p align="center">
+  <img src="docs/images/widget.png" alt="The widget on the taskbar, showing CPU, GPU and network readings">
+</p>
+
+TaskbarHWM puts your CPU, GPU, memory, disk and network readings in a small widget on the taskbar, so you can check
+temperatures and speeds without opening anything. Click the widget for the full picture.
+
+It is free, tiny (about 1 MB) and light: it usually sits at around 15 to 20 MB of memory.
+
+## A quick look
+
+<table>
+  <tr>
+    <td rowspan="2" valign="top" width="47%"><img src="docs/images/overview.png" alt="The pop-up above the widget, with current, minimum and maximum readings"></td>
+    <td valign="top"><img src="docs/images/settings-general.png" alt="The General settings page"></td>
+  </tr>
+  <tr>
+    <td valign="top"><img src="docs/images/settings-widget.png" alt="The Widget settings page"></td>
+  </tr>
+</table>
+
+## What you can do with it
+
+* **Watch your hardware**: usage, temperature, clock speed and power for the CPU and GPU, plus memory, disk space and
+  network speed.
+* **See the lowest and highest values** since the app started, to find out how hot things got during a game.
+* **Choose exactly what is shown**, separately for the taskbar and the pop-up.
+* **Make it yours**: font, text size, spacing, labels, and the order of everything. It follows Windows' light or dark
+  theme and your accent colour.
+* **Use it on several displays**, and have it move to another one while a game fills your main screen.
+* **Keep an eye on your Claude usage**, if you use Claude: how much of your 5-hour and weekly limits is gone, and when
+  they reset.
+
+## Getting started
+
+1. Download `TaskbarHWM-Setup-<version>.exe` from the
+   [latest release](https://github.com/joeabouserhal/TaskbarHWM/releases/latest) and run it.
+2. Follow the wizard. If you leave *Start TaskbarHWM when I sign in* ticked, it is there every time you start your PC.
+3. The widget appears on your taskbar. **Click it** for the pop-up, and **right-click it** for settings.
+
+To update, run the newer installer. Your settings are kept.
+
+You need **Windows 11 (64-bit)** and an account that can approve administrator prompts.
+
+## Common questions
+
+**Windows says it protected my PC. Is that normal?**
+Yes. The installer isn't code-signed, so SmartScreen may not recognise it. Choose *More info*, then *Run anyway*. Each
+release lists a SHA-256 checksum you can compare your download with.
+
+**Why does it need administrator rights?**
+Windows doesn't let ordinary programs read the CPU's temperature and power. TaskbarHWM uses a small, signed, open-source
+driver called PawnIO for that, and the installer adds it if you don't have it.
+
+**CPU temperature is missing.**
+Open **Settings > CPU**. The PawnIO card there says what is wrong and, if the driver is missing, has a button to install
+it. You may need to restart Windows afterwards.
+
+**GPU temperature is missing.**
+Install your graphics card's own driver from NVIDIA or AMD. That is where these readings come from.
+
+**The widget disappears when I play a game.**
+A fullscreen game covers the taskbar, and the widget with it. If you have a second display, turn on
+**Settings > General > Move to another display**.
+
+**It doesn't show on my second display.**
+Turn on *Show my taskbar on all displays* in Windows' taskbar settings, then pick the display in **Settings > General**.
+
+**How do I remove it?**
+Use *Settings > Apps > Installed apps* in Windows, like any other app. See [Uninstalling](#uninstalling) for what is
+left behind.
+
+---
+
+# Technical details
+
+The rest of this page covers every option, what is installed where, how the readings are taken, and how to build the app.
+
+It is written in Rust with plain Win32, Direct2D and DirectComposition: no GUI framework, no .NET, no background service.
+Below, "flyout" is the pop-up that opens when you click the widget.
+
+## All readings and options
 
 | Section | Readings |
 |---|---|
@@ -41,6 +127,10 @@ With several displays, **Settings > General > Displays** lets you show the widge
 display only (the default), on any displays you pick, or on all of them, including ones you connect later.
 Other displays need Windows' *Show my taskbar on all displays* setting turned on, since the widget sits on a taskbar.
 
+With more than one display, **Settings > General > Fullscreen apps > Move to another display** keeps the widget in
+view while a game, video or other fullscreen app covers every display it is on: it shows on another display's taskbar
+until the app closes or leaves fullscreen. With three or more displays you can pick which one, or let it use any free one.
+
 The widget keeps clear of the taskbar's own buttons: it sits at the far left when the icons are centered, and next to the notification area when they are left-aligned or the widget is too wide for the left side. With an auto-hiding taskbar it slides in and out with it.
 
 ## Requirements
@@ -51,7 +141,7 @@ The widget keeps clear of the taskbar's own buttons: it sits at the far left whe
   installed for these; the app uses the library the graphics driver already put in `System32`. Without them you
   still get GPU usage and VRAM.
 
-## Installing
+## Installing, step by step
 
 ### With the installer
 
@@ -183,7 +273,7 @@ powershell -File scripts\build-installer.ps1
 
 Builds the app, then compiles `installer\TaskbarHWM.iss`.
 
-Silent install for scripts: `TaskbarHWM-Setup-0.1.4.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
+Silent install for scripts: `TaskbarHWM-Setup-0.1.5.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
 (add `/TASKS="!autostart"` to skip autostart). `/DRYRUNPAWNIO` pretends PawnIO is missing and only downloads and
 verifies its installer, which is useful for testing.
 

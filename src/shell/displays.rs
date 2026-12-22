@@ -74,6 +74,19 @@ pub fn selected<'a>(chosen: &[String], all: &'a [Display]) -> Vec<&'a Display> {
     all.iter().filter(|d| d.primary).chain(all.first()).take(1).collect()
 }
 
+/// Where the widget goes while a fullscreen app covers it: `None` unless every display it is shown on (`shown`, each
+/// with whether something fullscreen covers it) is covered. `others` are the remaining displays that have a taskbar, in
+/// list order. A `preferred` display is used only if it is free; when it isn't connected, any free one will do.
+pub fn fullscreen_fallback(shown: &[(String, bool)], others: &[(String, bool)], preferred: &str) -> Option<String> {
+    if shown.is_empty() || shown.iter().any(|(_, covered)| !covered) {
+        return None;
+    }
+    if let Some((key, covered)) = others.iter().find(|(key, _)| !preferred.is_empty() && key == preferred) {
+        return (!covered).then(|| key.clone());
+    }
+    others.iter().find(|(_, covered)| !covered).map(|(key, _)| key.clone())
+}
+
 /// Every taskbar window, with the key of the display it is on.
 pub fn trays() -> Vec<(HWND, String)> {
     let mut out = Vec::new();
@@ -133,6 +146,31 @@ mod tests {
     fn a_choice_picks_just_those_displays() {
         let all = vec![d("A", true, 0), d("B", false, 2560)];
         assert_eq!(keys(selected(&["B".to_string()], &all)), ["B"]);
+    }
+
+    fn on(v: &[(&str, bool)]) -> Vec<(String, bool)> {
+        v.iter().map(|(k, c)| (k.to_string(), *c)).collect()
+    }
+
+    #[test]
+    fn the_widget_moves_only_when_every_display_it_is_on_is_covered() {
+        let others = on(&[("C", false)]);
+        assert_eq!(fullscreen_fallback(&on(&[("A", false)]), &others, ""), None);
+        assert_eq!(fullscreen_fallback(&on(&[("A", true), ("B", false)]), &others, ""), None);
+        assert_eq!(fullscreen_fallback(&on(&[("A", true), ("B", true)]), &others, "").as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn it_moves_to_the_first_free_display_or_the_chosen_one() {
+        let shown = on(&[("A", true)]);
+        let others = on(&[("B", true), ("C", false), ("D", false)]);
+        assert_eq!(fullscreen_fallback(&shown, &others, "").as_deref(), Some("C"));
+        assert_eq!(fullscreen_fallback(&shown, &others, "D").as_deref(), Some("D"));
+        // The chosen display is covered too: it stays hidden rather than turning up somewhere unexpected.
+        assert_eq!(fullscreen_fallback(&shown, &others, "B"), None);
+        // The chosen display isn't connected: any free one.
+        assert_eq!(fullscreen_fallback(&shown, &others, "Gone").as_deref(), Some("C"));
+        assert_eq!(fullscreen_fallback(&shown, &on(&[("B", true)]), ""), None);
     }
 
     #[test]

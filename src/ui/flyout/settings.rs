@@ -120,12 +120,15 @@ pub(super) fn page(p: &mut Painter, cfg: &Config, view: &View, tab: Tab) -> f32 
 
 // ---- building blocks ----
 
-fn group(p: &mut Painter, y: &mut f32, name: &str) {
+/// The heading over a group of settings: its icon, on a badge like the widget's labels have, and its name.
+fn group(p: &mut Painter, y: &mut f32, icon: Mark, name: &str) {
     let fm = p.fm;
     if *y > 0.0 {
         *y += GROUP_GAP - GAP;
     }
-    p.text(name, &fm.group, rect(X0 + 2.0, *y, X1, *y + GROUP_H), p.t.text);
+    p.fill(rect(X0, *y, X0 + GROUP_H, *y + GROUP_H), 4.0, p.t.badge_fill);
+    p.mark(icon, X0 + (GROUP_H - 16.0) / 2.0, *y + GROUP_H / 2.0, p.t.text);
+    p.text(name, &fm.group, rect(X0 + GROUP_H + 8.0, *y, X1, *y + GROUP_H), p.t.text);
     *y += GROUP_H + GAP;
 }
 
@@ -225,18 +228,18 @@ fn readings(p: &mut Painter, y: &mut f32, section: Section, cfg: &Config) {
             (m.name.to_string(), [Some(flyout), Some(pinned)])
         })
         .collect();
-    group(p, y, "What to show");
+    group(p, y, Mark::Glyph("\u{E7B3}"), "What to show");
     table(p, y, "Reading", ["Pop-up", "Taskbar"], &lines);
 }
 
 // ---- pages ----
 
 fn general(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
-    group(p, y, "Startup");
+    group(p, y, Mark::Glyph("\u{E7E8}"), "Startup");
     let about = view.autostart_msg.as_deref().unwrap_or("Open TaskbarHWM when you sign in.");
     switch(p, y, "Start with Windows", about, view.autostart, Action::Autostart(!view.autostart));
 
-    group(p, y, "Readings");
+    group(p, y, Mark::Glyph("\u{E9D9}"), "Readings");
     let cur = cfg.interval_ms;
     choice(
         p,
@@ -247,7 +250,7 @@ fn general(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
     );
     choice(p, y, "Temperature unit", "", &[("\u{00B0}C", !cfg.fahrenheit, Action::Fahrenheit(false)), ("\u{00B0}F", cfg.fahrenheit, Action::Fahrenheit(true))]);
 
-    group(p, y, "Displays");
+    group(p, y, Mark::Glyph("\u{E7F4}"), "Displays");
     // The widget always shows on at least one display: the last one left on is locked.
     let last_one = view.displays.iter().filter(|d| d.on).count() <= 1;
     let mut lines: Vec<(String, [Switch; 2])> = vec![("All displays".to_string(), [None, Some((view.all_displays, Some(Action::DisplayAll(!view.all_displays))))])];
@@ -265,11 +268,36 @@ fn general(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
             (false, _) => "Connect another display to show the widget on it too.",
         },
     );
+    if view.displays.len() < 2 {
+        return;
+    }
+
+    group(p, y, Mark::Glyph("\u{E740}"), "Fullscreen apps");
+    switch(
+        p,
+        y,
+        "Move to another display",
+        "While a game or video fills the screen the widget is on.",
+        cfg.fullscreen_move,
+        Action::FullscreenMove(!cfg.fullscreen_move),
+    );
+    // With two displays there is only one place to go; with more, pick one.
+    if cfg.fullscreen_move && view.displays.len() >= 3 {
+        let mut options = vec![("Any free", view.fullscreen_display.is_none(), Action::FullscreenDisplay(None))];
+        for (i, d) in view.displays.iter().enumerate() {
+            let short = d.label.split(" \u{00B7} ").next().unwrap_or(&d.label);
+            options.push((short, view.fullscreen_display == Some(i), Action::FullscreenDisplay(Some(i))));
+        }
+        choice(p, y, "Move it to", "", &options);
+    }
+    if cfg.fullscreen_move && !view.other_taskbars {
+        note(p, y, "Turn on \u{201C}Show my taskbar on all displays\u{201D} in Windows' taskbar settings for this to work.");
+    }
 }
 
 fn appearance(p: &mut Painter, y: &mut f32, cfg: &Config) {
     let fm = p.fm;
-    group(p, y, "Text");
+    group(p, y, Mark::Glyph("\u{E8D2}"), "Text");
     let name = if cfg.font.is_empty() { fonts::DEFAULT_LABEL } else { cfg.font.as_str() };
     let w = (p.text_width(name, &fm.seg) + 44.0).min(230.0);
     let (right, mid) = setting(p, y, "Font", "For the widget and the pop-up.", w);
@@ -280,7 +308,7 @@ fn appearance(p: &mut Painter, y: &mut f32, cfg: &Config) {
     p.text(name, &fm.row_label, rect(r.left + 12.0, r.top, r.right - 30.0, r.bottom), p.t.text);
     p.text("\u{E76C}", &fm.icon_small, rect(r.right - 28.0, r.top, r.right - 6.0, r.bottom), p.t.text_secondary);
 
-    group(p, y, "Pop-up");
+    group(p, y, Mark::Glyph("\u{E737}"), "Pop-up");
     // Lower tint opacity = more see-through. Buckets so a hand-edited value still highlights the nearest one.
     let bucket = if cfg.tint <= 120 { 0 } else if cfg.tint <= 180 { 1 } else { 2 };
     choice(
@@ -295,7 +323,7 @@ fn appearance(p: &mut Painter, y: &mut f32, cfg: &Config) {
 
 /// How the taskbar widget is laid out.
 fn widget(p: &mut Painter, y: &mut f32, cfg: &Config) {
-    group(p, y, "Size");
+    group(p, y, Mark::Glyph("\u{E8E9}"), "Size");
     let font = cfg.font_size;
     let (right, mid) = setting(p, y, "Text size", "", 96.0);
     p.stepper(right, mid - 14.0, &format!("{}", font as i32), (font > 9.0).then_some(Action::FontStep(-1)), (font < 15.0).then_some(Action::FontStep(1)));
@@ -303,7 +331,7 @@ fn widget(p: &mut Painter, y: &mut f32, cfg: &Config) {
     let (right, mid) = setting(p, y, "Spacing", "Room between the values.", 96.0);
     p.stepper(right, mid - 14.0, &format!("{}", gap as i32), (gap > 2.0).then_some(Action::GapStep(-1)), (gap < 24.0).then_some(Action::GapStep(1)));
 
-    group(p, y, "Row labels");
+    group(p, y, Mark::Glyph("\u{E8EC}"), "Row labels");
     let style = cfg.label_style.as_str();
     choice(
         p,
@@ -314,7 +342,7 @@ fn widget(p: &mut Painter, y: &mut f32, cfg: &Config) {
     );
     switch(p, y, "Badge", "A tinted box behind each label.", cfg.label_badge, Action::Badge(!cfg.label_badge));
 
-    group(p, y, "Order");
+    group(p, y, Mark::Glyph("\u{E8CB}"), "Order");
     let rows: Vec<Chip> = shown_rows(cfg).into_iter().map(|s| (s.key(), s.label(), Some(s))).collect();
     chips(p, y, "Rows", ListKind::Rows, &rows, "Put a reading on the taskbar.");
     let cols: Vec<Chip> = metrics::visible_kinds(cfg).into_iter().map(|k| (k.key(), k.label(), None)).collect();
@@ -353,7 +381,7 @@ fn gpu(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
             (short_gpu_name(&g.name), [Some(flyout), Some(pinned)])
         })
         .collect();
-    group(p, y, "Graphics cards");
+    group(p, y, Mark::Section(Section::Gpu), "Graphics cards");
     table(p, y, "Card", ["Pop-up", "Taskbar"], &lines);
     note(p, y, "With several cards on the taskbar they are labelled GPU1, GPU2 and so on.");
 }
@@ -367,7 +395,7 @@ fn short_gpu_name(name: &str) -> String {
 
 /// Connected local disks: which to show, and how to show their space.
 fn disks(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
-    group(p, y, "What to show");
+    group(p, y, Mark::Glyph("\u{E7B3}"), "What to show");
     if view.disks.is_empty() {
         setting(p, y, "No local disks found", "", 0.0);
     } else {
@@ -384,7 +412,7 @@ fn disks(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
         table(p, y, "Disk", ["Pop-up", "Taskbar"], &lines);
     }
 
-    group(p, y, "How it looks");
+    group(p, y, Mark::Glyph("\u{E790}"), "How it looks");
     let layout = cfg.disk_layout.as_str();
     choice(
         p,
@@ -409,7 +437,7 @@ fn disks(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
 
 fn network(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
     readings(p, y, Section::Net, cfg);
-    group(p, y, "How it looks");
+    group(p, y, Mark::Glyph("\u{E790}"), "How it looks");
     let unit = cfg.net_unit.as_str();
     choice(p, y, "Speed unit", "", &[("MB/s", unit == "bytes", Action::NetUnit("bytes")), ("Mbps", unit == "bits", Action::NetUnit("bits"))]);
     let layout = cfg.net_layout.as_str();
@@ -431,7 +459,7 @@ fn network(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
                 (name, [None, Some((a.included, Some(Action::NetAdapter(i))))])
             })
             .collect();
-        group(p, y, "Network adapters");
+        group(p, y, Mark::Glyph("\u{EDA3}"), "Network adapters");
         table(p, y, "Adapter", ["", "Counted"], &lines);
         note(p, y, "The speeds are the total of the adapters that are on.");
     }
@@ -440,7 +468,7 @@ fn network(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
 fn claude(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
     readings(p, y, Section::Claude, cfg);
 
-    group(p, y, "Usage limits");
+    group(p, y, Mark::Glyph("\u{EC4A}"), "Usage limits");
     let (tone, title, about) = usage_status(p.t, view);
     status(p, y, tone, title, &about, None);
     let m = cfg.claude_poll_minutes;
@@ -452,7 +480,7 @@ fn claude(p: &mut Painter, y: &mut f32, cfg: &Config, view: &View) {
         &[("1m", m == 1, Action::ClaudePoll(1)), ("2m", m == 2, Action::ClaudePoll(2)), ("5m", m == 5, Action::ClaudePoll(5)), ("10m", m == 10, Action::ClaudePoll(10))],
     );
 
-    group(p, y, "Terminal details");
+    group(p, y, Mark::Glyph("\u{E756}"), "Terminal details");
     let (tone, title, about, button) = terminal_status(p.t, view);
     status(p, y, tone, title, &about, button);
 }
@@ -552,14 +580,14 @@ fn pawn(p: &mut Painter, y: &mut f32, view: &View) {
     });
     let installable = view.pawn == Some(Unavailable::NotInstalled) && matches!(view.setup, SetupState::Idle | SetupState::Failed(_));
     let label = if matches!(view.setup, SetupState::Failed(_)) { "Retry" } else { "Install driver" };
-    group(p, y, "PawnIO driver");
+    group(p, y, Mark::Glyph("\u{EA86}"), "PawnIO driver");
     status(p, y, tone, &title, &about, installable.then_some((label, Action::InstallPawn)));
 }
 
 /// Version, and shortcuts to the settings file and the project page.
 fn about(p: &mut Painter, y: &mut f32) {
     let fm = p.fm;
-    group(p, y, "TaskbarHWM");
+    group(p, y, Mark::Glyph("\u{ECAA}"), "TaskbarHWM");
     let (right, mid) = setting(p, y, "Version", "", 100.0);
     p.text(env!("CARGO_PKG_VERSION"), &fm.value, rect(right - 100.0, mid - 12.0, right, mid + 12.0), p.t.text);
     let (right, mid) = setting(p, y, "Settings file", "config.toml, in your AppData folder.", 88.0);

@@ -113,7 +113,8 @@ enum Tab {
     About,
 }
 
-enum NavIcon {
+/// The icon beside a page's name or a section's heading: a Segoe Fluent Icons glyph, or the one drawn for a metric.
+enum Mark {
     Glyph(&'static str),
     Section(Section),
 }
@@ -137,18 +138,18 @@ impl Tab {
         }
     }
 
-    fn icon(self) -> NavIcon {
+    fn icon(self) -> Mark {
         match self {
-            Tab::General => NavIcon::Glyph("\u{E713}"),
-            Tab::Appearance => NavIcon::Glyph("\u{E771}"),
-            Tab::Widget => NavIcon::Glyph("\u{E90E}"),
-            Tab::Cpu => NavIcon::Section(Section::Cpu),
-            Tab::Gpu => NavIcon::Section(Section::Gpu),
-            Tab::Memory => NavIcon::Section(Section::Ram),
-            Tab::Disks => NavIcon::Section(Section::Disk),
-            Tab::Network => NavIcon::Section(Section::Net),
-            Tab::Claude => NavIcon::Section(Section::Claude),
-            Tab::About => NavIcon::Glyph("\u{E946}"),
+            Tab::General => Mark::Glyph("\u{E713}"),
+            Tab::Appearance => Mark::Glyph("\u{E771}"),
+            Tab::Widget => Mark::Glyph("\u{E90E}"),
+            Tab::Cpu => Mark::Section(Section::Cpu),
+            Tab::Gpu => Mark::Section(Section::Gpu),
+            Tab::Memory => Mark::Section(Section::Ram),
+            Tab::Disks => Mark::Section(Section::Disk),
+            Tab::Network => Mark::Section(Section::Net),
+            Tab::Claude => Mark::Section(Section::Claude),
+            Tab::About => Mark::Glyph("\u{E946}"),
         }
     }
 }
@@ -198,6 +199,10 @@ enum Action {
     DisplayAll(bool),
     /// Toggle display `index` (into the live display list) for the widget.
     DisplayToggle(usize),
+    /// Move the widget to another display while a fullscreen app covers it.
+    FullscreenMove(bool),
+    /// Which display it moves to: `index` into the live display list, or None for any free one.
+    FullscreenDisplay(Option<usize>),
     /// Open the folder that holds config.toml.
     OpenFolder,
     /// Open the project page in the browser.
@@ -718,10 +723,7 @@ impl<'a> Painter<'a> {
             self.fill(r, 4.0, self.t.hover_fill);
         }
         let c = self.t.text;
-        match tab.icon() {
-            NavIcon::Glyph(g) => self.text(g, &self.fm.icon, rect(x + 10.0, y, x + 30.0, y + NAV_ITEM_H), c),
-            NavIcon::Section(sec) => self.icon(sec, rect(x + 12.0, y + NAV_ITEM_H / 2.0 - 8.0, x + 28.0, y + NAV_ITEM_H / 2.0 + 8.0), c),
-        }
+        self.mark(tab.icon(), x + 12.0, y + NAV_ITEM_H / 2.0, c);
         self.text(tab.label(), &self.fm.row_label, rect(x + 40.0, y, x + NAV_W - 6.0, y + NAV_ITEM_H), c);
     }
 
@@ -733,6 +735,14 @@ impl<'a> Painter<'a> {
         }
         if m.bottom > m.top {
             self.hits.push(Hit { r: m, a });
+        }
+    }
+
+    /// A 16 px icon with its left edge at `x`, centred on `mid`.
+    fn mark(&mut self, m: Mark, x: f32, mid: f32, c: D2D1_COLOR_F) {
+        match m {
+            Mark::Glyph(g) => self.text(g, &self.fm.icon, rect(x - 2.0, mid - 11.0, x + 18.0, mid + 11.0), c),
+            Mark::Section(s) => self.icon(s, rect(x, mid - 8.0, x + 16.0, mid + 8.0), c),
         }
     }
 
@@ -1077,6 +1087,10 @@ struct View {
     gpus: Vec<GpuInfo>,
     displays: Vec<DisplayInfo>,
     all_displays: bool,
+    /// The display the widget moves to during fullscreen apps (index into `displays`), None = any free one.
+    fullscreen_display: Option<usize>,
+    /// Some display besides the main one has a taskbar ("Show my taskbar on all displays" is on).
+    other_taskbars: bool,
     adapters: Vec<AdapterInfo>,
     disks: Vec<DiskStats>,
     autostart: bool,
@@ -1122,6 +1136,8 @@ impl Fly {
             gpus,
             displays: display_rows,
             all_displays: cfg.widget_displays.iter().any(|k| k == displays::ALL),
+            fullscreen_display: all.iter().position(|d| d.key == cfg.fullscreen_display),
+            other_taskbars: displays::trays().len() >= 2,
             adapters,
             disks: self.snap.disks.clone(),
             autostart: self.autostart,
@@ -1468,6 +1484,10 @@ impl Fly {
                     // Every display on again is "all", which also covers displays plugged in later.
                     cfg.widget_displays = if sel.len() == all.len() { vec![displays::ALL.to_string()] } else { sel };
                 }
+            }
+            Action::FullscreenMove(on) => cfg.fullscreen_move = on,
+            Action::FullscreenDisplay(i) => {
+                cfg.fullscreen_display = i.and_then(|i| displays::list().get(i).map(|d| d.key.clone())).unwrap_or_default();
             }
             Action::OpenFolder => {
                 if let Some(appdata) = std::env::var_os("APPDATA") {

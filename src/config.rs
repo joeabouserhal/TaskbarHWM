@@ -43,6 +43,10 @@ pub struct Config {
     /// Displays whose taskbar shows the widget, by device name (`\.\DISPLAY2`). "*" means every display; empty means
     /// just the main one.
     pub widget_displays: Vec<String>,
+    /// While a fullscreen app covers every display the widget is on, show it on another display instead.
+    pub fullscreen_move: bool,
+    /// The display it moves to (device name). Empty means whichever other display is free.
+    pub fullscreen_display: String,
     /// How often Claude usage is read with `claude /usage`, in minutes (0 = never). Only runs while a Claude reading
     /// is switched on.
     pub claude_poll_minutes: u32,
@@ -83,6 +87,8 @@ impl Default for Config {
             net_layout: "combined".to_string(),
             net_adapters: Vec::new(),
             widget_displays: Vec::new(),
+            fullscreen_move: false,
+            fullscreen_display: String::new(),
             claude_poll_minutes: 2,
             setup_shown: false,
             schema: 0,

@@ -404,6 +404,19 @@ impl App {
         if desired.is_empty() {
             desired.extend(trays.first().map(|(tray, key)| (key.clone(), *tray)));
         }
+        // A fullscreen app covers all of them: show it on another display instead, if the user asked for that.
+        if self.cfg.fullscreen_move {
+            let shown: Vec<(String, bool)> = desired.iter().map(|(key, tray)| (key.clone(), fullscreen_covers(*tray))).collect();
+            let others: Vec<(String, bool)> = all
+                .iter()
+                .filter(|d| !desired.iter().any(|(key, _)| *key == d.key))
+                .filter_map(|d| trays.iter().find(|(_, key)| *key == d.key))
+                .map(|(tray, key)| (key.clone(), fullscreen_covers(*tray)))
+                .collect();
+            if let Some(key) = displays::fullscreen_fallback(&shown, &others, &self.cfg.fullscreen_display) {
+                desired.extend(trays.iter().find(|(_, k)| *k == key).map(|(tray, k)| (k.clone(), *tray)));
+            }
+        }
         // Drop windows that were destroyed (Explorer restarting takes its taskbar's windows with it) or are no longer wanted.
         let mut i = 0;
         while i < self.wins.len() {
@@ -453,15 +466,23 @@ impl App {
     /// Hides the widget on any display where a fullscreen window now covers it, and shows it again when that goes away.
     fn refresh_fullscreen(&mut self) {
         let width_dip = self.width_dip;
+        let mut changed = false;
         for i in 0..self.wins.len() {
             let fullscreen = fullscreen_covers(self.wins[i].tray);
             if fullscreen != self.wins[i].fullscreen {
+                changed = true;
                 self.wins[i].fullscreen = fullscreen;
                 place_win(&mut self.wins[i], width_dip);
                 if !self.wins[i].hidden {
                     self.render_win(i);
                 }
             }
+        }
+        // The widget may now belong on another display, or back where it was.
+        if changed && self.cfg.fullscreen_move {
+            self.sync_windows();
+            self.place_all();
+            self.render();
         }
     }
 
